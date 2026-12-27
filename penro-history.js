@@ -167,7 +167,9 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
     stats[cut ? "localCutCount" : "stageFoldCount"]++;
     const card = estimate(event.data);
     if (positive(price.shadowedTokenCount) && positive(card)) {
-      stats[cut ? "cutSavedTokens" : "foldSavedTokens"] += Math.max(0, price.shadowedTokenCount - card);
+      const change = price.shadowedTokenCount - card;
+      if (fold) return change;
+      stats.cutSavedTokens += Math.max(0, change);
     }
   } else if (summary && (src.kind === "compact-checkpoint" || src.kind === "spine-checkpoint")) {
     stats.nativeCompactions++;
@@ -183,6 +185,10 @@ async function summarize(session, end, meter) {
   const stats = Object.fromEntries(totals.map(key => [key, 0]));
   const estimate = message => meter.estimateMessage(message);
   let previous, lastTool;
+  // penro-fold writes one replacement call as consecutive prune/replace
+  // pairs. A survivor may grow when it absorbs evidence from a deleted span.
+  // Keep signed changes across page breaks and floor only the batch total.
+  let lastFoldSeq, foldNet = 0;
   const seen = new Set();
   const consume = (event, seq) => {
     if (event?.seq !== seq) throw Error("Incomplete session history");
@@ -194,7 +200,17 @@ async function summarize(session, end, meter) {
         stats.ingressOffloadCount++;
         stats.ingressSavedTokens += saving;
       }
-    } else if (event.type === "user/message") checkpoint(stats, event, previous, lastTool, estimate);
+    } else if (event.type === "user/message") {
+      const change = checkpoint(stats, event, previous, lastTool, estimate);
+      if (change !== undefined) {
+        if (lastFoldSeq !== seq - 2) {
+          stats.foldSavedTokens += Math.max(0, foldNet);
+          foldNet = 0;
+        }
+        foldNet += change;
+        lastFoldSeq = seq;
+      }
+    }
     if (event.surfaceOp) lastTool = event.type === "tool/result" ? seq : undefined;
     previous = event;
   };
@@ -210,6 +226,7 @@ async function summarize(session, end, meter) {
     if (events.length !== to - from) throw Error("Incomplete session page");
     for (let i = 0; i < events.length; i++) consume(events[i], from + i);
   }
+  stats.foldSavedTokens += Math.max(0, foldNet);
   return stats;
 }
 
