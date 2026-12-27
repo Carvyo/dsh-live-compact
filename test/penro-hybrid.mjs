@@ -1771,7 +1771,7 @@ test("hybrid: dynamic tool ingress, exact read/error boundaries and request pric
   const error = { result: { isError: true } };
   assert.equal((await ingress(x, "err", exact(floor), "bash", error)).content, undefined);
   assert.ok((await ingress(x, "err", exact(floor + 1), "bash", error)).content);
-  const vault = { exec: { arguments: { command: "cat " + shadowDirectory() + "/a.raw" } } };
+  const vault = { exec: { arguments: { command: "cat " + JSON.stringify(join(shadowDirectory(), "a.raw")) } } };
   assert.equal((await ingress(x, "recursion", huge, "bash", vault)).content, undefined);
   x.engine.liveConfig = { ingressMinTokens: 5000 };
   assert.equal((await ingress(x, "override", medium)).content, undefined);
