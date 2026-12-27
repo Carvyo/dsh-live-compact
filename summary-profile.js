@@ -16,8 +16,10 @@
  * - 只读取对端公开的模组导出，不修改对方的文件、配置或选项。
  */
 import { createRequire } from "node:module";
+import { STOCK_ENGINE } from "./adapter.js";
 
 const require = createRequire(import.meta.url);
+const RESERVED_ENGINES = new Set([STOCK_ENGINE, "dsh-live-compact"]);
 
 // 同步读取只为在改写预设配置之前拿到对方的模式与导出。对方的模组没有顶层 await，
 // Node 24 的 require(esm) 可直接取导出；取不到时保守地不接管。
@@ -43,9 +45,11 @@ function hasClaudeCodeInstruction(mod) {
 export function presetEngineAdapters(config) {
   const raw = Array.isArray(config?.presetEngines) ? config.presetEngines : [];
   const adapters = [];
+  const seen = new Set();
   for (const item of raw) {
     const name = typeof item?.name === "string" ? item.name.trim() : "";
-    if (!name) continue;
+    if (!name || seen.has(name) || RESERVED_ENGINES.has(name) || name.startsWith("cordis:")) continue;
+    seen.add(name);
     adapters.push({ name, summary: item.summary === "claude-code" ? "claude-code" : "native" });
   }
   return adapters;
@@ -53,15 +57,11 @@ export function presetEngineAdapters(config) {
 
 function resolvePeerMode(mod, config) {
   if (typeof mod?.resolveCompactionMode !== "function") return undefined;
-  try {
-    // 与对方 apply() 读同一份设定：插件 config > 环境变量 > $DSH_HOME 的设置文件 > 默认。
-    return mod.resolveCompactionMode(
-      config && typeof config === "object" && !Array.isArray(config) ? config : {},
-      process.env,
-    );
-  } catch {
-    return undefined;
-  }
+  // 与对方 apply() 读同一份设定：插件 config > 环境变量 > $DSH_HOME 的设置文件 > 默认。
+  return mod.resolveCompactionMode(
+    config && typeof config === "object" && !Array.isArray(config) ? config : {},
+    process.env,
+  );
 }
 
 /**
@@ -72,9 +72,24 @@ export function peerEngineProfile(engineName, entryConfig = {}, adapters = []) {
   const adapter = adapters.find((item) => item.name === engineName);
   if (!adapter) return null;
   const mod = readExportsSync(engineName);
-  const mode = resolvePeerMode(mod, entryConfig);
-  // native 不需要对端导出；claude-code 必须先确认对端确实提供这份摘要约定。
-  const ready = adapter.summary === "native" || hasClaudeCodeInstruction(mod);
+  let mode;
+  let ready = false;
+  try {
+    ready = mod !== undefined && (adapter.summary === "native" || hasClaudeCodeInstruction(mod));
+    mode = resolvePeerMode(mod, entryConfig);
+    // Configuration rewriting is synchronous. Observe rejected async resolvers
+    // immediately, but never let a pending mode authorize takeover.
+    if (mode && (typeof mode === "object" || typeof mode === "function") && typeof mode.then === "function") {
+      Promise.resolve(mode).catch(() => {});
+      mode = undefined;
+      ready = false;
+    }
+  } catch {
+    mode = undefined;
+    ready = false;
+  }
+  // A missing resolver is valid only after the module itself loaded cleanly.
+  // Failed inspection must never hide a peer's off/basic/weave preference.
   return Object.freeze({ name: adapter.name, summary: adapter.summary, mode, ready });
 }
 
