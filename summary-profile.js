@@ -16,6 +16,8 @@
  * - 只读取对端公开的模组导出，不修改对方的文件、配置或选项。
  */
 import { createRequire } from "node:module";
+import { isAbsolute } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { STOCK_ENGINE } from "./adapter.js";
 
 const require = createRequire(import.meta.url);
@@ -24,11 +26,20 @@ const RESERVED_ENGINES = new Set([STOCK_ENGINE, "dsh-live-compact"]);
 // 同步读取只为在改写预设配置之前拿到对方的模式与导出。对方的模组没有顶层 await，
 // Node 24 的 require(esm) 可直接取导出；取不到时保守地不接管。
 function readExportsSync(specifier) {
-  try { return require(specifier); } catch { return undefined; }
+  try {
+    if (specifier.startsWith("file:")) {
+      // A filesystem path cannot preserve a URL's query or fragment.
+      if (/[?#]/.test(specifier)) return undefined;
+      specifier = fileURLToPath(specifier);
+    }
+    return require(specifier);
+  } catch { return undefined; }
 }
 
 async function readExportsAsync(specifier) {
-  try { return await import(specifier); } catch { return undefined; }
+  try {
+    return await import(isAbsolute(specifier) ? pathToFileURL(specifier).href : specifier);
+  } catch { return undefined; }
 }
 
 function hasClaudeCodeInstruction(mod) {

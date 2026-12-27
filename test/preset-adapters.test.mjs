@@ -16,7 +16,7 @@ import Spine from "../index.js";
 import { setup } from "./helpers/hybrid.mjs";
 import { ENGINE_GENERATION, ENGINE_GENERATION_KEY, installPresetGate, rewritePresetConfig } from "../gate.js";
 import { configSchema, configSnapshot, ENGINE_DEFAULTS, engineConfig } from "../settings.js";
-import { peerEngineProfile, presetEngineAdapters, profileAcceptsTakeover } from "../summary-profile.js";
+import { loadSummaryProfile, peerEngineProfile, presetEngineAdapters, profileAcceptsTakeover } from "../summary-profile.js";
 
 const OURS = "dsh-live-compact";
 const Config = configSchema(z, BasicCompactionEngine.Config);
@@ -27,10 +27,11 @@ const [cordisMajor, cordisMinor] = require("@deepseek-ai/cordis/package.json").v
 const modernGroups = cordisMajor > 4 || cordisMajor === 4 && cordisMinor >= 1;
 const directory = mkdtempSync(join(tmpdir(), "spine-preset-adapters-"));
 const peer = join(directory, "peer.cjs");
+const peerURL = pathToFileURL(peer).href;
 const missing = join(directory, "missing-instruction.cjs");
 const failed = join(directory, "failed.cjs");
 const throwing = join(directory, "throwing-mode.cjs");
-const asynchronous = join(directory, "asynchronous.mjs");
+const asynchronous = join(directory, "asynchronous #1.mjs");
 writeFileSync(peer, `module.exports = {
   CLAUDE_CODE_COMPACTION_INSTRUCTION: "fixture nine-section summary",
   resolveCompactionMode(config) { return config.compactionMode ?? "claude"; },
@@ -147,6 +148,25 @@ test("both summary adapters fail closed on failed synchronous module or mode ins
   const clean = [{ name: missing, summary: "native" }];
   assert.equal(profileAcceptsTakeover(peerEngineProfile(missing, {}, clean)), true);
   assert.equal(engine(rewritePresetConfig(preset({}, missing), true, { presetEngines: clean })).name, OURS);
+});
+
+test("async summary profiles load by absolute path and file URL with a literal # in the filename", async () => {
+  for (const specifier of [asynchronous, pathToFileURL(asynchronous).href]) {
+    const profile = await loadSummaryProfile(specifier);
+    assert.equal(profile?.instruction, "fixture summary");
+    assert.equal(profile.id, specifier);
+  }
+});
+
+test("a CommonJS peer declared by file URL exposes its mode and summary without widening opt-in", async () => {
+  assert.equal(peerEngineProfile(peerURL, {}, adapters), null);
+  const declared = [{ name: peerURL, summary: "claude-code" }];
+  const profile = peerEngineProfile(peerURL, { compactionMode: "off" }, declared);
+  assert.equal(profile.ready, true);
+  assert.equal(profile.mode, "off");
+  assert.equal((await loadSummaryProfile(peerURL))?.instruction, "fixture nine-section summary");
+  const distinct = peerURL + "?other";
+  assert.equal(peerEngineProfile(distinct, {}, [{ name: distinct, summary: "native" }]).ready, false);
 });
 
 test("effective named and ID-only Include overrides revoke peers before any rename", () => {
@@ -314,6 +334,15 @@ function replacement(mounted) {
   return callback;
 }
 
+function mockEngineImports(Current, Original) {
+  return { async import(name) {
+    // Newer Cordis loaders convert Windows drive paths before calling internal.import.
+    if (Original && (name === peer || name === peerURL)) return { default: Original };
+    assert.equal(name, OURS);
+    return { default: Current };
+  } };
+}
+
 test("real Include preserves a peer inserted before a later off patch",
   { skip: !modernGroups, timeout: 8000 }, async t => {
   const { ctx, tree, warnings } = await host(t);
@@ -322,15 +351,10 @@ test("real Include preserves a peer inserted before a later off patch",
   writeFileSync(file, JSON.stringify(rows));
   const mounted = [];
   const originalConfigs = [];
-  const Current = replacement(mounted);
-  ctx.loader.internal = { async import(name) {
-    if (name === peer) return { default: function Original(owner, config) {
-      originalConfigs.push(config);
-      owner.provide("compaction", { owner: "original" });
-    } };
-    assert.equal(name, OURS);
-    return { default: Current };
-  } };
+  ctx.loader.internal = mockEngineImports(replacement(mounted), function Original(owner, config) {
+    originalConfigs.push(config);
+    owner.provide("compaction", { owner: "original" });
+  });
   const root = { presetEngines: adapters, minTokens: 25000 };
   await ctx.plugin(owner => installPresetGate(owner, root)).await();
   const input = { id: "insert-off-fixture", plugins: [{ id: "include", name: "cordis:include", config: {
@@ -365,11 +389,7 @@ for (const originalName of [STOCK_ENGINE, OURS, peer]) {
       config: [{ id: "engine", name: originalName }] }];
     writeFileSync(file, JSON.stringify(rows));
     const mounted = [];
-    const Current = replacement(mounted);
-    ctx.loader.internal = { async import(name) {
-      assert.equal(name, OURS);
-      return { default: Current };
-    } };
+    ctx.loader.internal = mockEngineImports(replacement(mounted));
     const root = { presetEngines: adapters, minTokens: 25000 };
     await ctx.plugin(owner => installPresetGate(owner, root)).await();
     const input = { id: "included-fixture", plugins: [{ id: "include", name: "cordis:include", config: {
@@ -402,15 +422,10 @@ test("a late gate accepts the custom entry's child-fiber provider and rebinds it
   { skip: !modernGroups, timeout: 8000 }, async t => {
   const { ctx, tree, warnings, info } = await host(t);
   const mounted = [];
-  const Current = replacement(mounted);
   function Wrapper(owner) {
     owner.plugin(function Child(child) { child.provide("compaction", { owner: "child" }); });
   }
-  ctx.loader.internal = { async import(name) {
-    if (name === peer) return { default: Wrapper };
-    assert.equal(name, OURS);
-    return { default: Current };
-  } };
+  ctx.loader.internal = mockEngineImports(replacement(mounted), Wrapper);
   await tree.root.update([{ id: "compaction", name: "cordis:group", group: true,
     isolate: { compaction: true }, config: [{ id: "engine", name: peer }] }]);
   await tree.await();
