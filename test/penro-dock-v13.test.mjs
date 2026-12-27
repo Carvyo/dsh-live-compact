@@ -870,3 +870,21 @@ test("session disable reports failure inside advanced settings and lets the user
   assert.equal(client.document.activeElement, elsewhere);
   client.unmount();
 });
+
+test("the after-compaction reading is separate from cumulative cache and responds to new receipts", async () => {
+  const client = clientHarness({ language: "zh" });
+  const reply = afterCompact => client.respond(client.requests.length - 1, snapshot("session-a", { afterCompact }));
+  client.render(liveProps());
+  reply({ state: "pending" });
+  await client.flush();
+  const panel = await openPanel(client);
+  assert.match(textOf(panel), /最近压缩后首步.*等待回复/);
+  for (const [read, expected] of [[90, "90.0%"], [0, "0%"], [100, "100%"], [null, "未上报"], [101, "未上报"]]) {
+    client.tick();
+    reply({ state: "observed", cacheReadTokens: read, measuredPromptTokens: 100 });
+    await client.flush();
+    const section = all(client.tree(), n => n.props.className === "lc-after-compact")[0];
+    assert.ok(textOf(section).includes(expected));
+    assert.ok(textOf(client.tree()).includes("75%"));
+  }
+});

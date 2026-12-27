@@ -590,3 +590,55 @@ test("freezing during capture catch-up leaves no waiting flag or scheduled retry
   changeControls(state, x.agent, "unfreeze");
   assert.equal(state.frozen, false);
 });
+
+test("the first completed request after either native summary survives every replay boundary", async () => {
+  const { observeNativeStep } = await import("../penro-history.js");
+  const events = [];
+  function append(type, data, options) {
+    events.push({ seq: events.length, type, data, ...options });
+  }
+  const reply = (read, interrupted = false) => append("assistant/message", {
+    interrupted, usage: { inputTokens: 9, cacheWriteTokens: 1, cacheReadTokens: read },
+  }, { surfaceOp: "append" });
+  const checkpoint = (kind, provider = "host", mismatch = false) => {
+    const id = "c-" + events.length;
+    append("compaction/start", { compactionId: id });
+    append("compaction/summary", { compactionId: id, provider, model: provider === "local" ? "spine-extract" : "llm",
+      shadowedSeqs: [0], shadowedRange: { start: 0, end: 0 }, usage: { inputTokens: 2, cacheReadTokens: 999 } });
+    append("user/message", { source: { kind, compactionId: mismatch ? "wrong" : id } },
+      { surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, sourceEventSeqs: [events.length - 2, events.length - 1, 0] });
+  };
+  const verify = async (expected, count) => {
+    for (let split = 0; split <= events.length; split++) {
+      const session = { id: "split", seq: split, inheritedEventCount: 0, eventAt: n => events[n],
+        readEvents: async (from, to) => events.slice(from, to) };
+      const state = { key: session.id };
+      bindStats(state, session);
+      const restoring = restoreStats(state, session, { estimateMessage: () => 1 });
+      for (const event of events.slice(split)) {
+        session.seq++;
+        observeNativeStep(state, session, event);
+      }
+      assert.ok(await restoring);
+      assert.deepEqual(state.statsPrefix.afterCompact, expected, "binding at event " + split);
+      if (split === events.length) assert.equal(state.nativeCompactions, count);
+    }
+  };
+  append("user/message", {}, { surfaceOp: "append" });
+  checkpoint("compact-checkpoint");
+  reply(0);
+  await verify({ state: "observed", cacheReadTokens: 0, measuredPromptTokens: 10 }, 1);
+  checkpoint("spine-checkpoint");
+  reply(120, true);
+  await verify({ state: "pending" }, 2);
+  reply(90);
+  checkpoint("spine-checkpoint", "local");
+  reply(1);
+  checkpoint("spine-checkpoint", "host", true);
+  reply(2);
+  await verify({ state: "observed", cacheReadTokens: 90, measuredPromptTokens: 100 }, 2);
+  checkpoint("compact-checkpoint");
+  reply(undefined);
+  reply(50);
+  await verify({ state: "observed", cacheReadTokens: null, measuredPromptTokens: null }, 3);
+});

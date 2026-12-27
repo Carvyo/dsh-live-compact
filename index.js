@@ -15,7 +15,8 @@
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns, ownsAutomatic } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
-import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut, recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
+import { appendCutCheckpoint, bindStats, observeNativeStep, observePrompt, recordLocalCut,
+  recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -2866,6 +2867,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
           this.noteEvent(session, event);
           const state = this.sessionState.get(session.id);
+          observeNativeStep(state, session, event);
           observeUsage(state, session, event);
           observePrompt(state, event);
           const penro = state?.penro;

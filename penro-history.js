@@ -144,6 +144,53 @@ function ingressReceipt(event, estimate) {
   return positive(cost) && cost < original ? original - cost : hint;
 }
 
+// The host and Live Compact use different sources for native summaries.
+// A deterministic local extract can use the same source as a native rewrite.
+function replacementKind(event, previous) {
+  const src = event.data?.source, op = event.surfaceOp, refs = event.sourceEventSeqs;
+  if (typeof src?.compactionId !== "string" || !src.compactionId || !Array.isArray(refs)) return;
+  if (op?.op !== "replace" || !["compaction/prune", "compaction/summary"].includes(previous?.type)) return;
+  const price = previous.data, seqs = price?.shadowedSeqs;
+  if (!Array.isArray(seqs) || !seqs.length || !price.shadowedRange || refs.at(-seqs.length - 1) !== previous.seq ||
+      price.shadowedRange.start !== op.startSeq || price.shadowedRange.end !== op.endSeq ||
+      !seqs.every((n, i) => Number.isSafeInteger(n) && n >= 0 && n < previous.seq && n === refs.at(i - seqs.length))) return;
+  const summary = previous.type === "compaction/summary";
+  if (summary && price.compactionId !== src.compactionId) return;
+  const cut = src.kind === "spine-checkpoint" &&
+    (!summary || (price.provider === "local" && price.model === "spine-extract"));
+  if (cut) return "cut";
+  if (!summary && src.kind === "spine-fold" && src.foldId === src.compactionId) return "fold";
+  if (summary && (src.kind === "compact-checkpoint" || src.kind === "spine-checkpoint")) return "native";
+}
+
+function settleNext(target, event) {
+  if (event.type !== "assistant/message" || event.surfaceOp !== "append" || event.data?.interrupted) return;
+  const pending = target.afterCompact?.state === "pending";
+  // The history scan might end just after a checkpoint. Keep one receipt
+  // while it runs, even if this live reply has no cache telemetry.
+  const joining = target.end > 0 && !target.restored && !target.firstLiveReply;
+  if (!pending && !joining) return;
+  const { inputTokens, cacheReadTokens, cacheWriteTokens = 0 } = event.data?.usage ?? {};
+  const valid = [inputTokens, cacheReadTokens, cacheWriteTokens].every(n => Number.isSafeInteger(n) && n >= 0);
+  const total = valid && inputTokens + cacheReadTokens + cacheWriteTokens;
+  const receipt = { state: "observed", cacheReadTokens: positive(total) ? cacheReadTokens : null,
+    measuredPromptTokens: positive(total) ? total : null };
+  if (joining) target.firstLiveReply = receipt;
+  if (pending) target.afterCompact = receipt;
+}
+
+export function observeNativeStep(state, session, event) {
+  const prefix = state?.statsPrefix;
+  if (!prefix || prefix.session.deref() !== session || event.seq < prefix.end) return;
+  // Read the price by sequence, including when the binding splits the pair.
+  if (event.type !== "user/message") return settleNext(prefix, event);
+  if (event.surfaceOp?.op !== "replace" || event.seq <= (session.inheritedEventCount ?? 0)) return;
+  let previous;
+  try { previous = session.eventAt?.(event.seq - 1); }
+  catch { return; } // A missing event must not interrupt the host callback.
+  if (replacementKind(event, previous) === "native") prefix.afterCompact = { state: "pending" };
+}
+
 function checkpoint(stats, event, previous, lastTool, estimate) {
   const src = event.data?.source, op = event.surfaceOp, refs = event.sourceEventSeqs;
   if (typeof src?.compactionId !== "string" || !src.compactionId || !Array.isArray(refs)) return;
@@ -154,23 +201,18 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
     stats.stageFoldCount++;
     return;
   }
-  if (op?.op !== "replace" || !["compaction/prune", "compaction/summary"].includes(previous?.type)) return;
-  const price = previous.data, seqs = price?.shadowedSeqs;
-  if (!Array.isArray(seqs) || !seqs.length || !price.shadowedRange || refs.at(-seqs.length - 1) !== previous.seq ||
-      price.shadowedRange.start !== op.startSeq || price.shadowedRange.end !== op.endSeq ||
-      !seqs.every((n, i) => Number.isSafeInteger(n) && n >= 0 && n < previous.seq && n === refs.at(i - seqs.length))) return;
-  const summary = previous.type === "compaction/summary";
-  if (summary && price.compactionId !== src.compactionId) return;
-  const cut = src.kind === "spine-checkpoint" &&
-    (!summary || (price.provider === "local" && price.model === "spine-extract"));
-  if (cut || (fold && !summary)) {
+  const kind = replacementKind(event, previous);
+  const cut = kind === "cut";
+  const price = previous?.data;
+  if (cut || kind === "fold") {
     stats[cut ? "localCutCount" : "stageFoldCount"]++;
     const card = estimate(event.data);
     if (positive(price.shadowedTokenCount) && positive(card)) {
       stats[cut ? "cutSavedTokens" : "foldSavedTokens"] += Math.max(0, price.shadowedTokenCount - card);
     }
-  } else if (summary && (src.kind === "compact-checkpoint" || src.kind === "spine-checkpoint")) {
+  } else if (kind === "native") {
     stats.nativeCompactions++;
+    stats.afterCompact = { state: "pending" };
   }
 }
 
@@ -196,6 +238,7 @@ async function summarize(session, end, meter) {
       }
     } else if (event.type === "user/message") checkpoint(stats, event, previous, lastTool, estimate);
     if (event.surfaceOp) lastTool = event.type === "tool/result" ? seq : undefined;
+    settleNext(stats, event);
     previous = event;
   };
   // V4 readEvents can resolve from memory. Awaiting it alone does not
@@ -231,6 +274,9 @@ export async function restoreStats(state, session, meter, logger, { dock = false
   prefix.pending ??= summarize(session, prefix.end, meter).then(stats => {
     if (state.statsPrefix !== prefix || session.seq < prefix.end) return false;
     if (totals.some(key => !Number.isSafeInteger((state[key] ?? 0) + stats[key]))) throw Error("Invalid session totals");
+    prefix.afterCompact ??= stats.afterCompact?.state === "pending" && prefix.firstLiveReply
+      ? prefix.firstLiveReply : stats.afterCompact;
+    delete prefix.firstLiveReply;
     for (const key of totals) state[key] = (state[key] ?? 0) + stats[key];
     state.peakTokens = Math.max(state.peakTokens ?? 0, stats.peakTokens ?? 0);
     prefix.restored = true;

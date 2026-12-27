@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
         restoringHint: "正在恢复累计统计，可以继续发送消息。",
         sessionTotals: "本会话累计",
         breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
+        afterCompact: "最近压缩后首步", nextWaiting: "等待回复", nextUnknown: "未上报",
+        nextHint: "最近一次原生压缩后首个完成请求的缓存读取和输入，不含摘要请求或本地小切。",
         preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
         following: "跟随设置", pinned: "仅本会话", inherit: "恢复跟随设置", choose: "指定本会话策略",
         latestHint: "根据剩余空间、压缩成本和回读情况决定何时折叠。",
@@ -57,6 +59,8 @@ window.__ModuleLoader__.load({
         restoringHint: "Restoring session totals. You can keep sending messages.",
         sessionTotals: "Session total",
         breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
+        afterCompact: "First step after compaction", nextWaiting: "Pending", nextUnknown: "Not reported",
+        nextHint: "Cache reads and input for the first completed request after the last native compaction. Excludes the summary request and local cuts.",
         preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
         following: "Using defaults", pinned: "This session", inherit: "Use defaults", choose: "Set a policy for this session",
         latestHint: "Balances space, compression cost and rereads when deciding when to fold.",
@@ -154,6 +158,22 @@ window.__ModuleLoader__.load({
         .lc-dock-panel :focus-visible, .lc-dock-trigger:focus-visible { outline: 2px solid var(--dsw-alias-link); outline-offset: 1px }
         @media (pointer: coarse) { .lc-dock-panel button, .lc-dock-panel summary { min-height: 34px } }
       `;
+
+      function compactCache(receipt, t, row) {
+        if (!receipt) return null;
+        const { cacheReadTokens: read, measuredPromptTokens: input } = receipt;
+        const known = receipt.state === "observed" && Number.isSafeInteger(input) && input > 0 &&
+          Number.isSafeInteger(read) && read >= 0 && read <= input;
+        const tenths = known && Math.round(read / input * 1000);
+        const label = !known ? t(receipt.state === "pending" ? "nextWaiting" : "nextUnknown") :
+          read === 0 ? "0%" : read === input ? "100%" : tenths === 0 ? "<0.1%" : tenths === 1000 ? ">99.9%" :
+            (tenths / 10).toFixed(1) + "%";
+        return h("details", { className: "lc-after-compact" },
+          h("summary", null, icon("M9 6l6 6-6 6", 12), t("afterCompact"),
+            h("span", { className: "lc-value", style: { marginInlineStart: "auto" } }, label)),
+          known && row(t("cache"), read.toLocaleString("en-US") + " / " + input.toLocaleString("en-US")),
+          h("div", { className: "lc-muted lc-policy-hint" }, t("nextHint")));
+      }
 
       function bar(value, color) {
         if (!finite(value)) return null;
@@ -409,6 +429,7 @@ window.__ModuleLoader__.load({
             t(data.sessionTotals ? "sessionTotals" : "since")),
           total > 0 ? h("div", { className: "lc-track lc-parts", "aria-hidden": true },
             layersByCount.map(([key, n, color]) => n > 0 ? h("span", { key, style: { flex: n, backgroundColor: color } }) : null)) : null,
+          compactCache(data.afterCompact, t, row),
           h("table", { className: "lc-counts" },
             h("thead", null, h("tr", null, ["layer", "times", "saved"].map((key) =>
               h("th", { key, scope: "col" }, t(key))))),

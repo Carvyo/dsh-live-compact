@@ -127,6 +127,8 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     ...(dock ? {
       showStatusPill: hybridSettings(engine.liveConfig).showStatusPill,
       sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
+      ...(state.statsPrefix.afterCompact && hybridSettings(engine.liveConfig).firstStepPrefix &&
+        { afterCompact: state.statsPrefix.afterCompact }),
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,
       measuredPromptTokens: state.promptTokens || null,
     } : {}),
