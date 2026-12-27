@@ -23,12 +23,33 @@ window.__ModuleLoader__.load({
         Number((value / (value < 1e6 ? 1000 : 1e6)).toFixed(1)) + (value < 1e6 ? "K" : "M");
       const count = (value) => finite(value) ? String(Math.round(value)) : "—";
       const ratio = (value) => finite(value) && value <= 1 ? Math.round(value * 100) + "%" : "—";
+      function firstStepRate(read, input) {
+        if (read === 0) return "0%";
+        if (read === input) return "100%";
+        // Reserve the endpoints for exact misses and full hits.
+        const tenths = Math.round(read / input * 1000);
+        return tenths === 0 ? "<0.1%" : tenths === 1000 ? ">99.9%" : (tenths / 10).toFixed(1) + "%";
+      }
       const policy = (value) => finite(value) ? String(Number(value.toFixed(3))) : "—";
       const sameStatus = (status, id) => status && typeof status === "object" && status.sessionId === id;
       const zh = {
         title: "会话压缩", open: "查看压缩统计与设置",
         current: "当前用量", peak: "峰值", saved: "预计节省", window: "上下文窗口", hit: "缓存命中率", shortHit: "命中",
         cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
+        prefixCache: "首轮前缀缓存", prefixHit: "首步命中", prefixUnreported: "未上报",
+        prefixBefore: "任务前的内容", prefixRules: "工作区指令", prefixSkills: "技能目录", prefixBoth: "工作区指令、技能目录",
+        prefixReads: "首步缓存读取 / 输入", prefixScope: "首步完成后按整次请求统计，无法单独衡量前缀收益。",
+        childCache: "子代理首轮缓存", child: "子代理", childRate: "合计命中", childReads: "读取 / 输入", childHit: "命中率",
+        childScope: "仅合计有读数的直属子代理，按首步输入量加权，不计入本会话累计。",
+        childCoverage: "已统计", childInherited: "继承历史", childUnavailable: "无法读取", childPending: "等待首步",
+        inheritedHint: "这个子代理继承了已有上下文，不计入独立子代理的首步命中率。",
+        fetchList: "展开查看", refreshList: "刷新", reading: "正在读取…", noHistory: "暂时无法读取",
+        viewOnly: "只读统计", longHistory: "历史较长，未恢复分层统计。", usageSource: "DSH 累计读取 / 输入",
+        prefixPending: "待首步完成", prefixPendingHint: "首步完成后可查看任务前的内容和缓存统计。",
+        prefixAbsent: "未前置", prefixAbsentHint: "首个任务前没有工作区指令或技能目录。",
+        prefixUnknown: "无法确认", prefixUnknownHint: "首步记录不足或此会话不适用，无法确认前置情况。",
+        prefixInactive: "当前预设未启用", prefixInactiveHint: "当前预设未开启首轮前缀优化。请检查预设覆盖，保存后重新加载预设。已有首步记录不会改变。",
+        prefixMissing: "未收到统计", prefixMissingHint: "当前服务未返回首步统计。更新插件后，请完全退出 DSH 再打开。",
         cold: "待恢复", restoring: "正在恢复统计",
         coldHint: "当前只显示历史会话。发送消息后可查看累计统计和调整压缩设置。",
         restoringHint: "正在恢复累计统计，可以继续发送消息。",
@@ -52,6 +73,21 @@ window.__ModuleLoader__.load({
         title: "Live Compact", open: "View compression statistics and controls",
         current: "Current usage", peak: "Peak", saved: "Estimated savings", window: "Context window", hit: "KV cache hit", shortHit: "KV",
         cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
+        prefixCache: "First-step prefix cache", prefixHit: "Hit rate", prefixUnreported: "Not reported",
+        prefixBefore: "Before the task", prefixRules: "Workspace instructions", prefixSkills: "Skill catalog",
+        prefixBoth: "Workspace instructions and skill catalog", prefixReads: "First-step cache reads / input",
+        prefixScope: "Reads cover the entire completed request in step one. The gain from reordering alone is unknown.",
+        childCache: "Subagent first steps", child: "Subagent", childRate: "Combined", childReads: "Reads / input", childHit: "Hit rate",
+        childScope: "Weighted by first-step input. Only direct subagents with readings count. These reads stay separate from session totals.",
+        childCoverage: "Measured", childInherited: "Inherited", childUnavailable: "Unavailable", childPending: "Pending",
+        inheritedHint: "This subagent inherited context. Its first step is excluded from the independent subagent hit rate.",
+        fetchList: "Show details", refreshList: "Refresh", reading: "Loading…", noHistory: "Temporarily unavailable",
+        viewOnly: "Read-only statistics", longHistory: "History too long to restore layer totals.", usageSource: "DSH reads / total input",
+        prefixPending: "Pending", prefixPendingHint: "Prefix and cache details will appear when the first step finishes.",
+        prefixAbsent: "Not observed", prefixAbsentHint: "Neither workspace instructions nor a skill catalog preceded the first task.",
+        prefixUnknown: "Unknown", prefixUnknownHint: "The first-step record is incomplete or this session is ineligible.",
+        prefixInactive: "Off in this preset", prefixInactiveHint: "First-step prefix optimization is off in this preset. Check overrides and reload the preset after saving. Existing first steps do not change.",
+        prefixMissing: "No data received", prefixMissingHint: "The service returned no first-step stats. After updating the plugin, fully quit DSH and reopen it.",
         cold: "Stored session", restoring: "Restoring statistics",
         coldHint: "This session is in history view. Send a message to load its totals and compression controls.",
         restoringHint: "Restoring session totals. You can keep sending messages.",
@@ -132,8 +168,15 @@ window.__ModuleLoader__.load({
         .lc-dock-panel .lc-confirm { padding: 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover) }
         .lc-dock-panel .lc-confirm .lc-row { margin-top: 8px }
         .lc-dock-panel .lc-confirm button:first-child { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)) }
-        .lc-dock-panel .lc-actions { display: flex; flex-wrap: wrap; gap: 4px }
-        .lc-dock-panel .lc-actions > button:last-child { margin-inline-start: auto }
+        .lc-dock-panel .lc-controls { display: flow-root; margin-top: 8px }
+        .lc-dock-panel .lc-actions { display: contents }
+        .lc-dock-panel .lc-actions > button:not(:last-child) { display: flex; margin-bottom: 4px }
+        .lc-dock-panel .lc-actions > button:last-child { float: inline-end; margin-inline-start: 4px }
+        .lc-dock-panel .lc-controls summary { box-sizing: border-box; width: fit-content }
+        @media (max-width: 280px) {
+          .lc-dock-panel .lc-actions button, .lc-dock-panel .lc-controls summary { padding-inline: 3px; gap: 2px }
+          .lc-dock-panel .lc-actions svg { display: none !important }
+        }
         .lc-dock-panel .lc-disable { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
           margin-top: 10px; padding-top: 8px; border-top: .5px solid var(--lc-line) }
         .lc-dock-panel .lc-disable button { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)); white-space: normal }
@@ -148,6 +191,20 @@ window.__ModuleLoader__.load({
           min-height: 28px; margin-left: -4px; padding: 4px; border-radius: 4px; list-style: none;
           background: transparent; -webkit-tap-highlight-color: transparent }
         .lc-dock-panel summary::-webkit-details-marker { display: none }
+        .lc-dock-panel .lc-cache-sections summary, .lc-dock-panel .lc-cache-sections .lc-row { flex-wrap: wrap; gap: 0 8px }
+        .lc-dock-panel .lc-cache-sections summary { padding-inline-end: 0 }
+        .lc-dock-panel .lc-cache-sections summary > span:first-child { display: inline-flex; align-items: center; gap: 4px }
+        .lc-dock-panel .lc-cache-sections .lc-value { margin-inline-start: auto }
+        .lc-dock-panel .lc-cache-sections .lc-muted { text-wrap: pretty }
+        .lc-dock-panel .lc-children-scroll { max-height: 168px; overflow: auto; overscroll-behavior: contain }
+        .lc-dock-panel .lc-children table { table-layout: fixed; margin: 0 }
+        .lc-dock-panel .lc-children th:first-child { width: 35%; word-break: break-word }
+        .lc-dock-panel .lc-children thead th:last-child { width: 22% }
+        .lc-dock-panel .lc-children tbody tr + tr > * { border-top: .5px solid var(--lc-line) }
+        .lc-dock-panel .lc-children .lc-muted { margin-top: 6px }
+        .lc-dock-panel .lc-cache-sections details[open] { padding-bottom: 6px }
+        .lc-dock-panel .lc-cache-sections details + details { border-top: .5px solid var(--lc-line) }
+        .lc-dock-panel .lc-refresh { padding-inline: 6px; color: var(--lc-accent) }
         .lc-dock-panel details[open] summary { margin-bottom: 6px }
         .lc-dock-panel details[open] summary svg { transform: rotate(90deg) }
         .lc-dock-panel [role=alert] { color: var(--dsw-alias-state-error-primary); margin-top: 8px }
@@ -161,6 +218,116 @@ window.__ModuleLoader__.load({
           h("span", { style: { width: Math.min(value, 1) * 100 + "%", backgroundColor: color } }));
       }
 
+      function reading(sample) {
+        const { cacheReadTokens: read, measuredPromptTokens: input } = sample ?? {};
+        if (!Number.isSafeInteger(read) || !Number.isSafeInteger(input) || input <= 0 || read < 0 || read > input) return null;
+        return { read, input, rate: firstStepRate(read, input),
+          pair: read.toLocaleString("en-US") + " / " + input.toLocaleString("en-US") };
+      }
+
+      function firstStepCache(prefix, enabled, t, row, expansion) {
+        const disclosure = (label, ...body) => h("details", { className: "lc-prefix-cache", ...expansion },
+          h("summary", null, h("span", null, icon("M9 6l6 6-6 6", 12), t("prefixCache")),
+            h("span", { className: "lc-value" }, label)), ...body);
+        const { state, instructions, skills } = prefix ?? {};
+        if (state === "inherited") return disclosure(t("childInherited"),
+          h("div", { className: "lc-muted lc-policy-hint" }, t("inheritedHint")));
+        const observed = state === "observed" && (instructions === true || skills === true);
+        const sample = reading(prefix);
+        const before = instructions === true ? (skills === true ? "prefixBoth" : "prefixRules") : "prefixSkills";
+        const status = !prefix ? (enabled === false ? "prefixInactive" : "prefixMissing") :
+          state === "pending" ? "prefixPending" : state === "absent" ? "prefixAbsent" : "prefixUnknown";
+        const label = !observed ? t(status) : sample ? t("prefixHit") + " " + sample.rate : t("prefixUnreported");
+        return disclosure(label,
+          observed && row(t("prefixBefore"), t(before)),
+          observed && row(t("prefixReads"), sample?.pair ?? "—"),
+          observed && enabled === false && h("div", { className: "lc-muted lc-policy-hint" }, t("prefixInactiveHint")),
+          h("div", { className: "lc-muted lc-policy-hint" }, t(observed ? "prefixScope" : status + "Hint")));
+      }
+
+      function childCache(data, t, row, list) {
+        if (!Number.isSafeInteger(data.childCount) || data.childCount <= 0) return null;
+        const title = t("childCache") + " · " + data.childCount;
+        const group = (label, ...body) => h("details", { className: "lc-children", onToggle: list.toggle },
+          h("summary", null, h("span", null, icon("M9 6l6 6-6 6", 12), title),
+            h("span", { className: "lc-value" }, label)), ...body);
+        if (!list.open) return group(t("fetchList"));
+        if (!list.result) return group(t("reading"));
+        const refresh = h("button", { type: "button", className: "lc-refresh", onClick: list.refresh }, t("refreshList"));
+        const children = list.result.children;
+        if (!Array.isArray(children) || children.length !== data.childCount)
+          return group(t("noHistory"), refresh);
+        let read = 0, input = 0, measured = 0;
+        const items = children.map((child, i) => {
+          const sample = child?.state === "observed" && (child.instructions === true || child.skills === true) && reading(child);
+          if (sample) {
+            read += sample.read;
+            input += sample.input;
+            measured++;
+          }
+          const status = child?.state === "inherited" ? "childInherited" : child?.state === "pending" ? "childPending" :
+            child?.state === "absent" ? "prefixAbsent" : child?.state === "observed" ? "prefixUnreported" : "childUnavailable";
+          const name = typeof child?.name === "string" && child.name || t("child") + " " + (i + 1);
+          return h("tr", { key: i },
+            h("th", { scope: "row" }, h("bdi", null, name)),
+            sample ? h("td", null, sample.pair) : h("td", { colSpan: 2 }, t(status)),
+            sample && h("td", null, sample.rate));
+        });
+        const combined = reading({ cacheReadTokens: read, measuredPromptTokens: input });
+        return group(combined ? t("childRate") + " " + combined.rate : "—",
+          h("div", { className: "lc-children-scroll" }, h("table", { className: "lc-counts", "aria-label": title },
+            h("thead", null, h("tr", null, ["child", "childReads", "childHit"].map(key => h("th", { key, scope: "col" }, t(key))))),
+            h("tbody", null, items))),
+          row(t("childCoverage") + " " + measured + " / " + data.childCount, combined?.pair ?? "—"),
+          h("div", { className: "lc-row lc-muted" }, h("span", null, t("childScope")), refresh));
+      }
+
+      // Detail reads are user-driven snapshots, separate from the ordinary poll.
+      // Failure must never bounce the poll between the header and the full log.
+      function useInspection(id, selector, revision, deny) {
+        const [snapshot, setSnapshot] = useState(null);
+        useEffect(() => {
+          setSnapshot(null);
+          if (!selector) return;
+          let active = true;
+          const abort = typeof AbortController === "function" ? new AbortController() : null;
+          const finish = value => { if (active) setSnapshot({ id, selector, revision, value }); };
+          (async () => {
+            try {
+              const response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id) + "&details=" + selector, {
+                credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+                ...(abort && { signal: abort.signal }),
+              });
+              if (!active) return;
+              if (response.status === 401 || response.status === 403) return deny();
+              const value = response.ok && await response.json();
+              if (!active) return;
+              if (sameStatus(value, id) && value.showStatusPill === false) return deny(value);
+              finish(sameStatus(value, id) ? value : {});
+            } catch { finish({}); }
+          })();
+          return () => { active = false; abort?.abort(); };
+        }, [id, selector, revision, deny]);
+        if (selector && snapshot?.id === id && snapshot.selector === selector && snapshot.revision === revision)
+          return snapshot.value;
+      }
+
+      function partialUsage(usage) {
+        const values = [usage?.uncachedInputTokens, usage?.cacheReadTokens, usage?.cacheWriteTokens];
+        if (!values.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+        const total = values[0] + values[1] + values[2];
+        if (Number.isSafeInteger(total) && total > 0) return { read: values[1], total };
+      }
+
+      function savedSetting(key, snapshot = scope?.getSnapshot?.()) {
+        return snapshot?.value?.[key] ?? snapshot?.user?.[key] ?? snapshot?.base?.[key];
+      }
+
+      function abortRequest(slot) {
+        slot.current?.controller?.abort();
+        slot.current = null;
+      }
+
       function LiveCompactPill(props) {
         const id = typeof props?.sessionId === "string" ? props.sessionId : "";
         const running = typeof props?.useSession === "function" ? Boolean(props.useSession((s) => s?.running)) : false;
@@ -168,41 +335,88 @@ window.__ModuleLoader__.load({
         const pressure = typeof props?.useProjection === "function" ? props.useProjection("contextPressure") : undefined;
         const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
           usage?.cacheReadTokens, usage?.cacheWriteTokens, pressure?.projectedTokens].join(":");
-        const [data, setData] = useState(null);
+        const [header, setData] = useState(null);
+        const [open, setOpen] = useState(false);
+        // A completed child can release its Agent before the history snapshot arrives.
+        // Keep only the disclosure choice across this gap, never its prior readings.
+        const [prefixOpen, setPrefixOpen] = useState(false);
+        const [listing, setListing] = useState(false);
+        const [revision, refresh] = useState(0);
+        const [historyRevision, refreshHistory] = useState(0);
+        const currentId = useRef(id), generation = useRef(0);
+        const poll = useRef(null), action = useRef(null);
+        currentId.current = id;
+
+        const cancelPoll = useCallback(() => {
+          ++generation.current;
+          abortRequest(poll);
+        }, []);
+
+        // A details read can be denied after a poll or an action was dispatched.
+        // Retire their replies. Only an explicit handover to another engine
+        // keeps the idle ownership probe, exactly as for a hidden header.
+        const deny = useCallback((status) => {
+          if (currentId.current !== id) return;
+          cancelPoll();
+          abortRequest(action);
+          setBusy(false);
+          setOpen(false);
+          setData({ sessionId: id, showStatusPill: false, managed: status?.managed });
+        }, [id, cancelPoll]);
+        const inspect = open && sameStatus(header, id) && header.inspectStored && header.showStatusPill !== false;
+        const stored = useInspection(id, inspect ? "history" : "", historyRevision, deny);
+        const data = stored?.readOnly ? { ...stored, cold: false,
+          activeTokens: pressure?.projectedTokens ?? pressure?.pressureTokens, window: pressure?.contextWindow } :
+          inspect && stored ? { ...header, inspectStored: false } : header;
         const restoring = sameStatus(data, id) && data.restoring === true;
         const preview = restoring || (sameStatus(data, id) && data.cold === true);
         const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
         const unmanaged = hidden && data.managed === false;
-        const [open, setOpen] = useState(false);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
         const [position, setPosition] = useState(null);
         const [confirming, setConfirming] = useState(false);
+        const [savedPrefix, setSavedPrefix] = useState(savedSetting("firstStepPrefix"));
+        useEffect(() => {
+          const sync = () => setSavedPrefix(savedSetting("firstStepPrefix"));
+          const unsubscribe = scope?.subscribe?.(sync);
+          sync();
+          return () => unsubscribe?.();
+        }, []);
+        const showPrefix = !(data?.firstStepPrefixEnabled === false && savedPrefix === false);
+        const receipt = data?.firstStepPrefix;
+        const prefix = receipt && typeof receipt === "object" && !Array.isArray(receipt) ? receipt : null;
+        const showFirst = !preview && showPrefix && (!!prefix || savedPrefix === true || data?.firstStepPrefixEnabled === true);
+        const keepFirst = open && !hidden && (showFirst || (inspect && !stored));
+        useEffect(() => { if (!keepFirst) setPrefixOpen(false); }, [keepFirst]);
+        const canList = open && showPrefix && sameStatus(data, id) && !hidden && data.childCount > 0;
+        useEffect(() => { if (!canList) setListing(false); }, [canList]);
+        const listed = useInspection(id, listing && canList ? "1" : "",
+          [revision, data?.childCount, running].join(":"), deny);
+        const list = {
+          open: listing, result: listed, toggle: e => setListing(e.currentTarget.open),
+          refresh: () => refresh(n => n + 1),
+        };
         const trigger = useRef(null), panel = useRef(null), freezeButton = useRef(null), cancelButton = useRef(null);
         const returnToFreeze = useRef(false);
         const enableButton = useRef(null), advanced = useRef(null), focusAfterToggle = useRef(null);
-        const currentId = useRef(id), generation = useRef(0), poll = useRef(null), action = useRef(null);
         const visibility = useRef(null);
-        currentId.current = id;
         visibility.current = { hidden, unmanaged };
-
-        const cancelPoll = useCallback(() => {
-          generation.current += 1;
-          poll.current?.controller?.abort();
-          poll.current = null;
-        }, []);
+        const readOnly = useRef(false);
+        readOnly.current = !!data?.readOnly;
 
         useEffect(() => {
           setData(null);
           setOpen(false);
+          setPrefixOpen(false);
+          setListing(false);
           setConfirming(false);
           setBusy(false);
           setError("");
           setPosition(null);
           return () => {
             cancelPoll();
-            action.current?.controller?.abort();
-            action.current = null;
+            abortRequest(action);
           };
         }, [id, cancelPoll]);
 
@@ -318,6 +532,7 @@ window.__ModuleLoader__.load({
         const sendAction = useCallback(async (payload) => {
           if (!id || action.current) return;
           cancelPoll();
+          if (readOnly.current) return;
           const request = { id, controller: typeof AbortController === "function" ? new AbortController() : null };
           action.current = request;
           setConfirming(false);
@@ -353,8 +568,8 @@ window.__ModuleLoader__.load({
         if (!id || hidden || !sameStatus(data, id)) return null;
         const disabled = data.enabled === false;
         const t = props.t ?? ((key) => en[key]);
-        const alert = error ? h("div", { role: "alert" }, t(error.key)) : null;
-        const inlineError = error?.action === "disable" && !disabled && !confirming;
+        const alert = error && !data.readOnly ? h("div", { role: "alert" }, t(error.key)) : null;
+        const inlineError = !data.readOnly && error?.action === "disable" && !disabled && !confirming;
         const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
         const source = data.presetOverride === true ? t("pinned") : data.presetOverride === false ? t("following") : "";
         const activeTokens = preview ? pressure?.projectedTokens ?? pressure?.pressureTokens : data.activeTokens;
@@ -365,7 +580,8 @@ window.__ModuleLoader__.load({
         const pillText = preview ? (finite(activeTokens) ? tokens(activeTokens) : t("title")) + " · " + previewLabel :
           tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
           " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (disabled ? " · " + t("disabled") : data.frozen ? " · " + t("frozen") : "");
-        const description = preview ? pillText : [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
+        const label = data.readOnly ? (finite(activeTokens) ? tokens(activeTokens) + " · " : "") + t("viewOnly") : pillText;
+        const description = preview || data.readOnly ? label : [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
           t("window") + " " + tokens(windowTokens), t("saved") + " " + tokens(data.savedTokens),
           t("hit") + " " + ratio(data.cacheHitRate), t(preset), disabled ? t("disabled") : data.frozen ? t("frozen") : null].filter(Boolean).join(" · ");
         const hasCacheSample = finite(data.cacheReadTokens) && finite(data.measuredPromptTokens) &&
@@ -382,11 +598,17 @@ window.__ModuleLoader__.load({
         const row = (label, value) => h("div", { className: "lc-row" },
           h("span", null, label), h("span", { className: "lc-value" }, value));
         const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
+        const partial = data.partial && partialUsage(usage);
+        const waiting = inspect && !stored;
+        const historyNotice = !inspect || stored?.readOnly ? null :
+          h("div", { className: "lc-row", role: "status" }, t(waiting ? "reading" : "noHistory"),
+            !waiting && h("button", { type: "button", className: "lc-refresh", onClick: () => refreshHistory(n => n + 1) }, t("refreshList")));
         const panelNode = open && position ? h("div", {
           ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": t("title"), className: "lc-dock-panel",
           "data-live-compact-popover": "true", style: position,
         },
         preview ? h("div", { className: "lc-section lc-section-first" },
+          historyNotice,
           finite(activeTokens) && row(t("window"), h("span", null, tokenValue(activeTokens),
             windowTokens && h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
           bar(usageRatio, "var(--lc-accent)"),
@@ -398,12 +620,20 @@ window.__ModuleLoader__.load({
           row(t("window"), h("span", null, tokenValue(data.activeTokens),
             h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
           bar(usageRatio, "var(--lc-accent)"),
-          h("div", { className: "lc-row lc-muted", style: { marginTop: 5, flexWrap: "wrap" } },
+          !data.partial && h("div", { className: "lc-row lc-muted", style: { marginTop: 5, flexWrap: "wrap" } },
             h("span", null, t("peak"), " ", tokenValue(data.peakTokens)),
             h("span", null, t("saved"), " ", tokenValue(data.savedTokens))),
-          h("div", { style: { marginTop: 8 } }, row(t("cache"), hasCacheSample
-            ? h("span", null, tokenValue(data.cacheReadTokens), " / ", tokenValue(data.measuredPromptTokens)) : "—"))),
-        h("div", { className: "lc-section" },
+          partial && row(t("usageSource"), tokens(partial.read) + " / " + tokens(partial.total)),
+          !data.partial && h("div", { style: { marginTop: 8 } }, row(t("cache"), hasCacheSample
+            ? h("span", null, tokenValue(data.cacheReadTokens), " / ", tokenValue(data.measuredPromptTokens)) : "—")),
+          showPrefix && h("div", { className: "lc-cache-sections" },
+            showFirst && firstStepCache(prefix, data.firstStepPrefixEnabled, t, row, {
+              open: prefixOpen, onToggle: e => {
+                if (currentId.current === id && e.currentTarget.isConnected !== false) setPrefixOpen(e.currentTarget.open);
+              },
+            }),
+            childCache(data, t, row, list))),
+        !data.partial && h("div", { className: "lc-section" },
           h("div", { className: "lc-row" },
             h("span", { className: "lc-heading" }, t("breakdown"), h("span", { className: "lc-value" }, count(total))),
             t(data.sessionTotals ? "sessionTotals" : "since")),
@@ -417,6 +647,7 @@ window.__ModuleLoader__.load({
                 h("th", { scope: "row" }, h("span", { className: "lc-dot", style: { backgroundColor: color } }),
                   key === "native" ? null : "L" + (index + 1) + " ", t(key)),
                 h("td", null, count(n)), h("td", null, key === "native" ? "—" : tokenValue(data.savedByLayer?.[key]))))))),
+        data.readOnly ? h("div", { className: "lc-section lc-muted" }, t(data.partial ? "longHistory" : "viewOnly")) :
         h("div", { className: "lc-section" },
           confirming && !data.frozen ? h("div", { className: "lc-confirm", role: "group", "aria-label": t("prompt") },
             t("prompt"),
@@ -428,7 +659,7 @@ window.__ModuleLoader__.load({
               h("span", { className: "lc-heading" }, t("preset")),
               h("span", { className: "lc-value" }, t(preset), source ? " · " + source : null)),
             h("div", { className: "lc-policy-hint" }, t(preset + "Hint")),
-            h("div", { style: { marginTop: 8 } },
+            h("div", { className: "lc-controls" },
               h("div", { className: "lc-actions" },
                 disabled && h("button", { ref: enableButton, type: "button", disabled: busy,
                   onClick: () => sendAction({ action: "enable" }) }, t("enable")),
@@ -469,7 +700,7 @@ window.__ModuleLoader__.load({
           "aria-haspopup": "dialog", "aria-controls": panelId, "aria-expanded": open,
           "aria-label": t("title") + ": " + description, title: t("open") + " · " + description,
           onClick: () => setOpen((value) => !value) },
-          icon(layers), h("span", null, pillText)),
+          icon(layers), h("span", null, label)),
         panelNode && typeof createPortal === "function" && typeof document !== "undefined" ? createPortal(panelNode, document.body) : panelNode);
       }
 
@@ -491,7 +722,7 @@ window.__ModuleLoader__.load({
         let remove;
         const update = () => {
           const snapshot = scope?.getSnapshot?.();
-          const visible = snapshot?.value?.showStatusPill ?? snapshot?.user?.showStatusPill ?? snapshot?.base?.showStatusPill;
+          const visible = savedSetting("showStatusPill", snapshot);
           if (visible === false || snapshot?.status === "loading") {
             remove?.();
             remove = undefined;

@@ -5,6 +5,7 @@ import { hybridSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
+import { prefixInspector } from "./penro-subagents.js";
 import { offload } from "./penro-ingress.js";
 import { captureLegacyKind } from "./penro-ingress-kind.js";
 
@@ -287,7 +288,17 @@ const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | un
 // A service can be shared by multiple preset revisions. Never use the first
 // engine's config, or accept a web session ID as an archive directory.
 function controlsFor(engines, pairing) {
-  function run(sessionId, request, invokingAgent) {
+  const inspect = prefixInspector(pairing.firstStepKind);
+  const visible = engine => engines.has(engine) && !engine.disposed && !engine.standDown() &&
+    hybridSettings(engine.liveConfig).showStatusPill;
+  const isChild = (header, id) => header?.origin === "subagent" && header.id === id &&
+    typeof header.parentSession === "string" && !!header.parentSession && header.parentSession !== id;
+  function residentChild(engine, id) {
+    const agent = engine.hostService("agents")?.get?.(id);
+    const session = agent ? agent.session : engine.hostService("sessions")?.get?.(id);
+    if (session?.id === id && isChild(session.header, id)) return session;
+  }
+  function run(sessionId, request, invokingAgent, details = false) {
     if (!sessionId) return null;
     let resident = false, unmanaged = false;
     for (const engine of engines) {
@@ -307,7 +318,21 @@ function controlsFor(engines, pairing) {
       }
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
-      return controlStatus(engine, agent, controller, { dock: !invokingAgent });
+      const session = agent.session;
+      const result = controlStatus(engine, agent, controller, { dock: !invokingAgent });
+      if (details !== "1") return result;
+      return result.then(async status => {
+        if (!status?.childCount || status.showStatusPill === false) return status;
+        const prefix = controller.state.statsPrefix;
+        const catalog = prefix?.children;
+        if (!catalog || prefix.session.deref() !== session) return null;
+        const children = await inspect.children(engine, sessionId, catalog);
+        if (!engines.has(engine) || agent.session !== session || controller.state.statsPrefix !== prefix ||
+            (typeof registry?.get === "function" && registry.get(sessionId) !== agent) || !owns(engine, agent) ||
+            engine.sessionState.get(sessionId) !== controller.state ||
+            !hybridSettings(engine.liveConfig).showStatusPill) return null;
+        return { ...status, childCount: children.length, children };
+      });
     }
     if (unmanaged && !request && !invokingAgent) {
       return { sessionId, managed: false, showStatusPill: false, reason: "other-compaction-engine" };
@@ -315,23 +340,53 @@ function controlsFor(engines, pairing) {
     return resident ? null : undefined;
   }
   return {
-    async getStatus(id) {
-      const live = run(id);
-      if (live !== undefined) return live;
-      // DSH can show a stored conversation without mounting its Agent. Do not
-      // resume it, open an event reader or derive an archive path from a web ID.
+    async getStatus(id, details = false) {
+      const currentStatus = () => run(id, null, null, details);
+      const live = currentStatus();
+      if (live || !id) return live;
+      // A still-bound child can belong to a different preset revision. Its
+      // event receipts are readable by the owner, but controls must stay with
+      // the owning controller. No stateFor(), wake-up or parent substitution.
       for (const engine of engines) {
-        if (engine.disposed || engine.standDown() || !hybridSettings(engine.liveConfig).showStatusPill) continue;
+        if (!visible(engine)) continue;
+        const session = residentChild(engine, id);
+        if (!session) continue;
+        const { parentSession, createdAt } = session.header;
+        const card = { sessionId: id, storedChild: true, cold: true, inspectStored: true };
+        if (!details) return card;
+        const enabled = hybridSettings(engine.liveConfig).firstStepPrefix;
+        const history = await inspect.resident(engine, session, enabled).catch(() => null);
+        if (!visible(engine) || residentChild(engine, id) !== session ||
+            session.header.parentSession !== parentSession || session.header.createdAt !== createdAt) return null;
+        const active = currentStatus();
+        if (active) return active;
+        return history ? { ...card, ...history, readOnly: true } : { ...card, historyUnavailable: true };
+      }
+      if (live === null) return null;
+      // Collapsed pills use metadata only. An explicit expansion can read a
+      // bounded snapshot from the host, without ever activating a stored Agent.
+      for (const engine of engines) {
+        if (!visible(engine)) continue;
         const storage = engine.hostService("sessionPersistence");
         if (typeof storage?.stat !== "function") continue;
         const stored = await storage.stat(id);
-        const current = run(id);
+        const current = currentStatus();
         if (current !== undefined) return current;
         const header = stored?.header;
-        if (!engines.has(engine) || engine.disposed || engine.standDown() ||
-            !hybridSettings(engine.liveConfig).showStatusPill || header?.id !== id || header.cwd === undefined ||
-            header.origin === "subagent" || stored.formatStatus === "migration-required") return null;
-        return { sessionId: id, cold: true };
+        if (!visible(engine) || header?.id !== id || header.cwd === undefined ||
+            stored.formatStatus === "migration-required") return null;
+        const child = header.origin === "subagent";
+        if (child && !isChild(header, id)) return null;
+        const enabled = hybridSettings(engine.liveConfig).firstStepPrefix;
+        const cold = { sessionId: id, cold: true, ...(child && { storedChild: true }) };
+        if ((!child && !enabled) || typeof storage.open !== "function") return cold;
+        cold.inspectStored = true;
+        if (!details) return cold;
+        const history = await inspect.history(engine, storage, stored, enabled, details === "1").catch(() => null);
+        const active = currentStatus();
+        if (active !== undefined) return active;
+        if (!visible(engine)) return null;
+        return history ? { ...cold, ...history, readOnly: true } : { ...cold, historyUnavailable: true };
       }
       return null;
     },

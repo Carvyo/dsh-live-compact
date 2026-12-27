@@ -85,7 +85,7 @@ function syncLive(state, session) {
 
 // Capture the exclusive boundary before any live callbacks. Only a status
 // request needs to read the prefix, including when the engine is hot-loaded.
-export function bindStats(state, session) {
+export function bindStats(state, session, classify) {
   if (!session || typeof session !== "object") return;
   const previous = state.statsPrefix;
   if (previous?.session.deref() === session && (previous.end == null || session.seq >= previous.end)) return;
@@ -102,12 +102,98 @@ export function bindStats(state, session) {
           candidate.cuts.count + candidate.native < boundary.cuts.count + boundary.native)) boundary = candidate;
     }
   }
-  state.statsPrefix = { session: new WeakRef(session), ...(boundary ?? livePrefix(session)) };
+  const start = boundary ?? livePrefix(session);
+  state.statsPrefix = { session: new WeakRef(session), ...start,
+    first: classify && session.header?.isSeeded === false && session.inheritedEventCount === 0
+      ? { classify, kinds: [], next: start.end } : undefined };
 }
 
-export function observePrompt(state, event) {
-  if (!state || event.type !== "assistant/message" || event.data?.interrupted) return;
-  if (event.seq < state.statsPrefix?.end) return;
+// A session can have at most two stable blocks before its initial task. Keep
+// only their kinds and the first step's final receipt, never a message or ID.
+function observeFirstStep(first, event) {
+  if (!first || first.result) return;
+  const { type, data } = event;
+  // Stand-down may skip callbacks. Retries can replace the prompt after
+  // an overflow. Neither sequence proves the order of the final request.
+  if (event.seq !== first.next || event.surfaceOp?.op === "replace" ||
+      type === "step/end" || type === "turn/end" ||
+      (type === "turn/start" && data?.turn !== 1) ||
+      (type === "step/start" && (data?.turn !== 1 || data?.step !== 1))) {
+    first.result = { state: "unavailable" };
+    return;
+  }
+  first.next++;
+  if (type === "user/message" && first.kinds.length < 3 && !first.kinds.includes("task")) {
+    first.kinds.push(event.surfaceOp === "append" ? first.classify(data) : undefined);
+  }
+  // Only the committed assistant message settles step one, never an attempt.
+  if (type !== "assistant/message") return;
+  if (data?.turn !== 1 || data?.step !== 1 || data.interrupted || event.surfaceOp !== "append") {
+    first.result = { state: "unavailable" };
+    return;
+  }
+  first.result = stepUsage(data.usage);
+}
+
+function stepUsage(usage) {
+  const { inputTokens, cacheReadTokens, cacheWriteTokens = 0 } = usage ?? {};
+  const valid = [inputTokens, cacheReadTokens, cacheWriteTokens].every(n => Number.isSafeInteger(n) && n >= 0);
+  const total = valid && inputTokens + cacheReadTokens + cacheWriteTokens;
+  return positive(total) ? { cacheReadTokens, measuredPromptTokens: total }
+    : { cacheReadTokens: null, measuredPromptTokens: null };
+}
+
+// Only the parent's own catalog can add a child. A relayed message, a task
+// label or an inherited catalog is not proof of a direct relationship.
+function observeCatalog(target, event) {
+  const { type, data } = event;
+  if (type === "subagent/catalog" && ["continuable", "one-shot", "unknown"].includes(data?.mode)) {
+    const { childId: id, childCreatedAt: createdAt, name } = data;
+    if (typeof id !== "string" || !id || id.length > 200 || /[\\/\x00-\x1f\x7f:]/.test(id) ||
+        id === "." || id === ".." || !Number.isSafeInteger(createdAt) || createdAt < 0) return;
+    target.children ??= new Map();
+    if (!target.children.has(id)) target.children.set(id, { id, createdAt,
+      name: typeof name === "string" && name.length <= 96 && !/[\x00-\x1f\x7f]/.test(name) ? name : undefined });
+  }
+}
+
+// A bounded read of a child is sufficient. Never create or resume its Agent.
+export function firstStepFromHistory(session, events, classify) {
+  if (session.header?.isSeeded !== false || session.inheritedEventCount !== 0 || !classify)
+    return { state: "unavailable" };
+  const first = { classify, kinds: [], next: 0 };
+  for (const event of events) {
+    observeFirstStep(first, event);
+    if (first.result) break;
+  }
+  return firstResult(first, session.seq);
+}
+
+export function firstStepStatus(state) {
+  const prefix = state.statsPrefix;
+  return firstResult(prefix?.first, prefix?.session?.deref()?.seq);
+}
+
+function firstResult(first, seq) {
+  if (!first || first.result?.state === "unavailable") return { state: "unavailable" };
+  if (!first.result) return { state: first.next === seq ? "pending" : "unavailable" };
+  const { kinds } = first;
+  if (kinds[0] === "task") return { state: "absent" };
+  let i = 0;
+  const instructions = kinds[i] === "agent-instructions";
+  if (instructions) i++;
+  const skills = kinds[i] === "skill-catalog";
+  if (skills) i++;
+  if (kinds[i] !== "task") return { state: "unavailable" };
+  return { state: "observed", instructions, skills, ...first.result };
+}
+
+export function observePrompt(state, event, session) {
+  if (!state || event.seq < state.statsPrefix?.end) return;
+  if (session && state.statsPrefix?.session.deref() !== session) return;
+  observeFirstStep(state.statsPrefix?.first, event);
+  if (state.statsPrefix) observeCatalog(state.statsPrefix, event);
+  if (event.type !== "assistant/message" || event.data?.interrupted) return;
   const u = event.data?.usage;
   if (!u) return;
   const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
@@ -177,15 +263,21 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
 const HISTORY_PAGE = 1024;
 const yieldToHost = () => new Promise(resolve => setImmediate(resolve));
 
-async function summarize(session, end, meter) {
+async function summarize(session, end, meter, classify) {
   const start = session.inheritedEventCount ?? 0;
   if (!Number.isSafeInteger(start) || start < 0 || start > end) throw Error("Invalid session boundary");
   const stats = Object.fromEntries(totals.map(key => [key, 0]));
+  const first = classify && { classify, kinds: [], next: start };
+  const catalog = {};
+  stats.first = first;
+  stats.catalog = catalog;
   const estimate = message => meter.estimateMessage(message);
   let previous, lastTool;
   const seen = new Set();
   const consume = (event, seq) => {
     if (event?.seq !== seq) throw Error("Incomplete session history");
+    observeFirstStep(first, event);
+    observeCatalog(catalog, event);
     if (event.type === "assistant/message") observePrompt(stats, event);
     else if (event.type === "tool/result") {
       const saving = ingressReceipt(event, estimate);
@@ -228,11 +320,24 @@ export async function restoreStats(state, session, meter, logger, { dock = false
   }
   // Polls, actions and the slash command share one flight. Merge only after
   // every page succeeds; callbacks may have added live totals while we waited.
-  prefix.pending ??= summarize(session, prefix.end, meter).then(stats => {
+  prefix.pending ??= summarize(session, prefix.end, meter, prefix.first?.classify).then(stats => {
+    const { first, catalog } = stats;
     if (state.statsPrefix !== prefix || session.seq < prefix.end) return false;
     if (totals.some(key => !Number.isSafeInteger((state[key] ?? 0) + stats[key]))) throw Error("Invalid session totals");
     for (const key of totals) state[key] = (state[key] ?? 0) + stats[key];
     state.peakTokens = Math.max(state.peakTokens ?? 0, stats.peakTokens ?? 0);
+    // Hot attachment may split the initial batch or its reply across the
+    // history/live boundary. Join in log order only after every page succeeded.
+    if (first && !first.result) {
+      first.kinds = [...first.kinds, ...prefix.first.kinds].slice(0, 3);
+      first.result = prefix.first.result;
+      first.next = prefix.first.next;
+    }
+    prefix.first = first;
+    if (catalog.children) {
+      for (const [id, child] of prefix.children ?? []) if (!catalog.children.has(id)) catalog.children.set(id, child);
+      prefix.children = catalog.children;
+    }
     prefix.restored = true;
     return true;
   }).catch(() => {

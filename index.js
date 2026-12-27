@@ -225,6 +225,18 @@ function initialContextKind(message) {
   }
 }
 
+function initialTask(source) {
+  return source?.kind === "user" ||
+    (source?.kind === "agent-message" && source.form === "relay" && nonempty(source.senderSessionId));
+}
+
+// Describe the committed order, not the decision returned to the waterfall.
+// Another listener can still change which messages the host admits.
+function firstStepKind(message) {
+  if (message?.role !== "user" || !nonempty(message.id)) return;
+  return initialTask(message.source) ? "task" : initialContextKind(message);
+}
+
 function orderFirstStep(engine, event, decision) {
   try {
     if (decision?.kind !== "enter" || event.signal?.aborted || !owns(engine, event.agent)) return decision;
@@ -236,8 +248,7 @@ function orderFirstStep(engine, event, decision) {
     const source = task?.source;
     if (!Array.isArray(event.messages) || event.messages.length !== 1 || task?.role !== "user" || !nonempty(task.id) ||
         !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5) return decision;
-    if (source?.kind !== "user" &&
-        !(source?.kind === "agent-message" && source.form === "relay" && nonempty(source.senderSessionId))) return decision;
+    if (!initialTask(source)) return decision;
     const blocks = new Map();
     const ids = new Set([task.id]);
     for (const message of input.slice(1)) {
@@ -2825,7 +2836,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const pairing = {
         before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
         genuineUser: (session, seq) => classifyUserEvent(session, seq).isGenuineUserBoundary,
-        createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf,
+        createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf, firstStepKind,
         isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
       };
       const bindHybrid = () => {
@@ -2867,7 +2878,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           this.noteEvent(session, event);
           const state = this.sessionState.get(session.id);
           observeUsage(state, session, event);
-          observePrompt(state, event);
+          observePrompt(state, event, session);
           const penro = state?.penro;
           // Our checkpoint hooks apply the measured delta after append returns.
           // A synchronous session/event must not discard the provider baseline first.
@@ -3137,7 +3148,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let state = this.sessionState.get(key);
     if (state) {
       if (state.statsPrefix?.session.deref() !== agent.session) bindSessionControls(state, agent.session);
-      bindStats(state, agent.session);
+      bindStats(state, agent.session, firstStepKind);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
       this.sessionState.set(key, state);
@@ -3172,7 +3183,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       cardRawPaths: [],
       cardRawPathsStructured: false,
     };
-    bindStats(state, agent.session);
+    bindStats(state, agent.session, firstStepKind);
     bindSessionControls(state, agent.session);
     this.sessionState.set(key, state);
     this.enforceSessionLimits(key);
