@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,7 +38,9 @@ class HeldWorker extends FakeWorker {
     this.native.postMessage(message, transfer);
   }
   async acknowledge(index) {
-    const reply = await this.replies.get(this.posts[index].id).promise;
+    const { id, payload } = this.posts[index];
+    enter(`HeldWorker.acknowledge(${index}) ${payload.operation}`);
+    const reply = await this.replies.get(id).promise;
     assert.equal(reply.ok, true);
     assert.ok(reply.result);
     this.emit("message", reply);
@@ -46,13 +49,33 @@ class HeldWorker extends FakeWorker {
 }
 threads.Worker = FakeWorker;
 syncBuiltinESMExports();
-const deadline = setTimeout(() => { throw new Error("worker lifecycle did not settle"); }, 4000);
+// One budget covers cold imports, Windows ACL setup for fresh roots and the native worker.
+const deadlineMs = process.platform === "win32" ? 15_000 : 8_000;
+const startedAt = performance.now();
+let phase;
+let overduePhase = null;
+function enter(nextPhase) {
+  const elapsedMs = performance.now() - startedAt;
+  // Synchronous work can cross the deadline before the timer gets a turn.
+  if (!overduePhase && elapsedMs >= deadlineMs) overduePhase = phase;
+  phase = nextPhase;
+  fs.writeSync(2, `[lifecycle +${Math.round(elapsedMs)}ms] ${nextPhase}\n`);
+}
+function checkDeadline(timerFired = false) {
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  if (timerFired || overduePhase || elapsedMs >= deadlineMs) {
+    throw new Error(`worker lifecycle did not settle within ${deadlineMs} ms (elapsed: ${elapsedMs} ms, phase: ${overduePhase ?? phase})`);
+  }
+}
+const deadline = setTimeout(() => checkDeadline(true), deadlineMs);
 try {
+  enter("import index.js");
   const { default: Engine } = await import("../../index.js");
   const root = join(tmpdir(), `spine-pool-lifecycle-${process.pid}`);
   process.env.SPINE_SHADOW_DIR = root;
   const host = { ctx: { logger: { warn() {}, info() {} } } };
   const save = (name) => Engine.prototype.saveShadowAsync.call(host, [], true, join(root, name), "test");
+  enter("idle retirement");
   const first = save("first.txt");
   const old = workers[0];
   // Advance only the idle timer, preserving the actual retirement callback.
@@ -68,6 +91,7 @@ try {
   await new Promise((resolve) => { retired = resolve; });
   retired = null;
 
+  enter("replacement after idle retirement");
   const second = save("second.txt");
   const replacement = workers[1];
   old.emit("exit", 1);
@@ -78,6 +102,7 @@ try {
   replacement.complete(1);
   await Promise.all([second, third]);
 
+  enter("exit with a pending save and replacement");
   replacement.emit("exit", 0);
   const pending = save("pending.txt");
   assert.equal(workers.length, 3, "an idle exited worker must be replaced");
@@ -91,6 +116,7 @@ try {
 
   // The fake worker never clones the views. Exercise the real byte accounting
   // without encoding or writing hundreds of MiB.
+  enter("FIFO byte limit");
   const MiB = 1024 * 1024;
   const bytes = new Uint8Array(129 * MiB);
   const submit = (id, size) => Engine.prototype.saveShadowBodyAsync.call(
@@ -106,6 +132,7 @@ try {
   worker.complete(2);
   await Promise.all(batch);
 
+  enter("oversized FIFO head");
   const oversized = [submit("D", 1), submit("E", 129), submit("F", 1)];
   assert.deepEqual(order().slice(3), ["D"]);
   worker.complete(3);
@@ -116,6 +143,7 @@ try {
   await Promise.all(oversized);
   worker.emit("exit", 0);
   // Exit after adoption but before the deferred metrics head can dispatch.
+  enter("deferred metrics setup");
   const { setup } = await import("../helpers/hybrid.mjs");
   const { archiveIngress } = await import("../../penro-vault.js");
   const { shadowFileIdentity } = await import("../../shadow.js");
@@ -135,6 +163,7 @@ try {
   let dispose;
   const x = await setup({ after(fn) { dispose = fn; } });
   x.begin();
+  enter("archive before deferred metrics");
   const hook = ingress(x, "exit");
   await tick();
   const exiting = workers.at(-1);
@@ -146,6 +175,7 @@ try {
   const queued = saveArchive(x, exiting, "ingress:queued");
   assert.equal(x.engine.inflightSessionSaves.get(x.session.id), 1);
   assert.equal(exiting.posts.length, 1, "only the acknowledged archive was dispatched");
+  enter("exit with deferred metrics");
   exiting.emit("exit", 0);
   await assert.rejects(queued, { code: "ESHADOWWORKER" });
   await metrics;
@@ -161,19 +191,24 @@ try {
   }
 
   async function siblingDisposal(exitCode) {
+    const scenario = exitCode === undefined ? "HeldWorker" : `FakeWorker exit=${exitCode}`;
+    enter(`${scenario} sibling setup`);
     let disposeOwner, disposeSibling;
     const owner = await setup({ after(fn) { disposeOwner = fn; } });
     const sibling = await setup({ after(fn) { disposeSibling = fn; } }, {}, undefined, process.env.SPINE_SHADOW_DIR);
     owner.begin();
+    enter(`${scenario} first ingress`);
     const preview = ingress(owner, "first");
     await tick();
     const active = workers.at(-1);
+    const held = active instanceof HeldWorker;
     const second = saveArchive(owner, active, "ingress:second");
     assert.equal(owner.engine.inflightSessionSaves.get(owner.session.id), 2);
     const closing = disposeSibling();
     await tick(); // Let the sibling enter disposal before either acknowledgement.
-    if (active instanceof HeldWorker) await active.acknowledge(0);
+    if (held) await active.acknowledge(0);
     else acknowledgeArchive(owner, active, 0);
+    enter(`${scenario} preview and metrics dispatch`);
     assert.match((await preview).content[0].text, /shadow:ingress:first/);
     const metrics = pendingIngressMetrics();
     assert.ok(metrics);
@@ -182,30 +217,34 @@ try {
     assert.equal(active.posts.length, 2);
     await tick();
     assert.deepEqual(active.posts.map(p => p.payload.operation), ["ingress", "ingress", "ingress-metrics", "ingress"]);
-    if (active instanceof HeldWorker) {
-      await active.acknowledge(1);
-      assert.ok((await second).current());
-    } else {
-      active.complete(1);
-      await second;
-    }
+    if (held) await active.acknowledge(1);
+    else active.complete(1);
+    enter(`${scenario} second archive`);
+    const archived = await second;
+    if (held) assert.ok(archived.current());
+    enter(`${scenario} sibling disposal`);
     await closing;
     assert.ok(sibling.engine.disposed);
     assert.ok(!active.terminated, "sibling disposal must not terminate the owner's worker");
     assert.equal(owner.engine.inflightSessionSaves.get(owner.session.id), 1);
     assert.equal(pendingIngressMetrics(), metrics);
-    if (active instanceof HeldWorker) {
+    if (held) {
       await active.acknowledge(2);
       await active.acknowledge(3);
+      enter(`${scenario} queued archive`);
       assert.ok((await queued).current());
     } else {
+      enter(`${scenario} queued rejection`);
       active.emit("exit", exitCode);
       await assert.rejects(queued, { code: "ESHADOWWORKER" });
     }
+    enter(`${scenario} metrics`);
     await metrics;
     assert.equal(pendingIngressMetrics(), undefined);
+    enter(`${scenario} archive read`);
     assert.equal((await read).lines[0].text, "archived line");
     assert.equal(owner.engine.inflightSessionSaves.size, 0);
+    enter(`${scenario} owner disposal`);
     await disposeOwner();
     assert.ok(owner.engine.disposed);
     assert.ok(active.terminated);
@@ -215,6 +254,7 @@ try {
 
   // The last owner closes admission even when the only work is a deferred
   // metrics head and a save queued behind it. A new owner gets a fresh FIFO.
+  enter("last owner setup and adoption");
   let disposeNext, disposeLast;
   const next = await setup({ after(fn) { disposeNext = fn; } });
   const last = await setup({ after(fn) { disposeLast = fn; } }, {}, undefined, process.env.SPINE_SHADOW_DIR);
@@ -229,6 +269,7 @@ try {
   const waiting = saveArchive(last, draining, "ingress:waiting");
   assert.equal(draining.posts.length, 1);
   let closed = false;
+  enter("last owner drain and successor creation");
   const closing = disposeLast().then(() => { closed = true; });
   await tick();
   assert.deepEqual(draining.posts.slice(1).map(p => p.payload.operation), ["ingress-metrics", "ingress"]);
@@ -247,6 +288,7 @@ try {
   draining.emit("exit", 1);
   // Both engines have now submitted work on the successor. Releasing one
   // waits for its own save, without waiting for or terminating the other's.
+  enter("successor peer disposal");
   let disposePeer;
   const peer = await setup({ after(fn) { disposePeer = fn; } }, {}, undefined, process.env.SPINE_SHADOW_DIR);
   const peerSave = saveArchive(peer, successor, "ingress:peer");
@@ -262,6 +304,7 @@ try {
   await Promise.all([peerSave, leaving]);
   assert.equal(peer.engine.inflightSessionSaves.size, 0);
   assert.ok(!successor.terminated);
+  enter("successor final disposal");
   successor.complete(2);
   await tail;
   await disposeNext();
@@ -270,6 +313,7 @@ try {
   threads.Worker = HeldWorker;
   syncBuiltinESMExports();
   await siblingDisposal();
+  checkDeadline();
   console.log("pass shadow pool lifecycle");
 } finally {
   threads.Worker = NativeWorker;
