@@ -53,6 +53,7 @@ test("every current public subpath imports, including the host client bundle", a
 test("the packed client includes the current composer dock in its single factory", () => {
   const source = readFileSync(new URL("../client/live-compact-dock.js", import.meta.url), "utf8");
   const bundle = readFileSync(new URL("../client.js", import.meta.url), "utf8");
-  assert.ok(bundle.includes(source.trimEnd().split("\n").map(line => line ? "    " + line : "").join("\n")));
+  const expected = source.trimEnd().split(/\r?\n/).map(line => line ? "    " + line : "").join("\n");
+  assert.ok(bundle.replace(/\r\n/g, "\n").includes(expected));
   assert.match(bundle, /const scope = ctx\.configForms\.get\(NS\);\s*registerLiveCompactPill\(ctx, require, scope\);/);
 });
