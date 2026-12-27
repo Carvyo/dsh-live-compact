@@ -474,7 +474,8 @@ function pressureFields(config, route, window, reserve = route?.maxTokens) {
   const thresholdRatio = policy?.thresholdRatio ?? config.thresholdRatio;
   const headroomTokens = policy?.headroomTokens ?? config.headroomTokens;
   const maxTokens = policy?.maxTokens ?? config.maxTokens;
-  const fields = { thresholdRatio, headroomTokens, maxTokens };
+  const minSummaryTokens = policy?.minSummaryTokens ?? config.minSummaryTokens;
+  const fields = { thresholdRatio, headroomTokens, maxTokens, minSummaryTokens };
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return fields;
   const messageBudgetTokens = window - reserve;
   const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, messageBudgetTokens - headroomTokens));
@@ -510,8 +511,10 @@ function effectivePressureConfig(engine, agent, defaults, base, window) {
       engine.appendOnlyGuard(agent)) {
     // Basic normally derives the output cap from headroom at construction.
     // Preserve explicit user/policy caps, even ones equal to the old default.
+    // Basic validates the minimum even when a dedicated model summarizes.
+    const cap = Math.max(effective, base.minSummaryTokens ?? 0);
     return Object.freeze({ ...engine.config, headroomTokens: effective,
-      ...(defaults.implicitMax ? { maxTokens: Math.min(base.maxTokens, effective) } : {}) });
+      ...(defaults.implicitMax ? { maxTokens: Math.min(base.maxTokens, cap) } : {}) });
   }
   return engine.config;
 }

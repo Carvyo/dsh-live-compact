@@ -655,3 +655,27 @@ for (const change of ["preset handover", "Session replacement", "unbinding to un
     assert.equal(x.session.surface.replaceGeneration, 0);
   });
 }
+
+if (BasicCompactionEngine.Config.dict.minSummaryTokens) {
+  test("#194 an implicit cap cannot undercut the minimum summary output", async t => {
+    const minSummaryTokens = 32768;
+    const peer = { summarizationProvider: "summary", summarizationModel: "fast" };
+    const target = { provider: reasoningRoute.provider, model: reasoningRoute.model };
+    for (const [name, config, provider] of [
+      ["same model", { minSummaryTokens }, target.provider],
+      ["dedicated", { ...peer, minSummaryTokens }, peer.summarizationProvider],
+      ["forced current model", { ...peer, minSummaryTokens, forceCurrentModel: true }, target.provider],
+      ["model policy", { modelPolicies: [{ ...target, ...peer, minSummaryTokens }] }, peer.summarizationProvider],
+    ]) await t.test(name, async t => {
+      const x = await fixture(t, config);
+      // When a cap is too small Basic may attempt to shorten tool results
+      // before reporting SummaryTooLargeError. The fixture has no pruner.
+      x.ctx.get("toolResultPruner").pruneContent = () => null;
+      assert.ok(await x.pressure(210000));
+      assert.equal(x.calls.length, 1);
+      assert.equal(x.calls[0].provider, provider);
+      assert.ok(x.calls[0].maxTokens >= minSummaryTokens);
+      assert.equal(x.engine.config.maxTokens, 65536);
+    });
+  });
+}
