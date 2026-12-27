@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { usesWindowPressure } from "../adapter.js";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
@@ -707,7 +708,7 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
 
 test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   async function run(t, {
-    floor = 2000, window = 256000, growth = 0, route = "fixture", config = {}, shortTail = false,
+    floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
     work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
   } = {}) {
     const x = await setup(t, { turnEndMinGain: floor, ...config });
@@ -721,7 +722,10 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     else if (pending) x.agent.model = { current: () => ({ provider: route, model: "new-model" }) };
     x.session.requestContext = () => ({ ...x.agent.options, provider: route, contextWindow: window });
     const state = x.engine.stateFor(x.agent);
-    state.turnBase = x.meter.measure(x.session).totalTokens - growth;
+    const total = x.meter.measure(x.session).totalTokens;
+    const growth = (projected ?? total) - total;
+    assert.ok(growth >= 0 && growth <= total);
+    state.turnBase = total - growth;
     const before = [...x.session.surface.nodes];
     const save = t.mock.method(x.engine, "saveShadowBodyAsync");
     const done = await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
@@ -823,6 +827,12 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   await t.test("leave the original ranking alone when disabled", async (t) => {
     await checkOpening(t, 0, 62000, false);
   });
+  // 224k minus headroom. Only pre-RC hosts also subtract the 8,192 output reserve.
+  const line = usesWindowPressure() ? 158464 : 150272;
+  for (const delta of [-1, 0]) await t.test("projected pressure " + (line + delta), async (t) => {
+    const { cuts } = await run(t, { window: 224000, projected: line + delta });
+    assert.equal(cuts.length, delta === 0 ? 1 : 0);
+  });
   for (const [name, options] of [
     ["pending model selection before request header changes", { pending: true }],
     ["headless selection without an agent model reader", { pending: "event" }],
@@ -830,7 +840,6 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     ["route pressure override", { config: {
       modelPolicies: [{ provider: "fixture", model: "gpt-5.4", thresholdRatio: 0.35 }],
     } }],
-    ["projected pressure", { growth: 90000 }],
     ["unknown window", { window: null }],
     ["changed route", { route: "different" }],
     ["sufficient gain", { floor: 100 }],

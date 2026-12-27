@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
-import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
+import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext, usesWindowPressure } from "./adapter.js";
 import { DEFAULTS, ENGINE_DEFAULTS, configSnapshot, engineConfig, finite, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
@@ -344,6 +344,7 @@ async function loadPiAiCatalog() {
 }
 
 const { BasicCompactionEngine } = await loadBase();
+const windowPressure = usesWindowPressure();
 const { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } = await loadCompaction();
 const { createUserMessage, isAgentLoopRequest, markAgentLoopRequest } = await loadLlm();
 
@@ -477,7 +478,9 @@ function pressureFields(config, route, window, reserve = route?.maxTokens) {
   const fields = { thresholdRatio, headroomTokens, maxTokens };
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return fields;
   const messageBudgetTokens = window - reserve;
-  const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, messageBudgetTokens - headroomTokens));
+  // Since 0.4 RC, only ratio retention uses the message budget.
+  const pressureBudget = windowPressure ? window : messageBudgetTokens;
+  const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, pressureBudget - headroomTokens));
   const retention = policy?.retainRatio != null || policy?.retainTokens != null ? policy : config;
   const retainTokens = (policy?.retainTail ?? config.retainTail) === false ? 0 :
     retention.retainTokens ?? Math.floor(messageBudgetTokens * retention.retainRatio);
@@ -497,15 +500,23 @@ function implicitPressureDefaults(engine, route) {
   const live = configSnapshot(engine.liveConfig);
   if (policy?.headroomTokens != null || engine.config.headroomTokens !== ENGINE_DEFAULTS.headroomTokens ||
       (live.headroomTokens != null && !live.implicitHeadroomTokens) || finite(process.env.SPINE_HEADROOM_TOKENS) != null) return;
-  return { implicitMax: policy?.maxTokens == null && live.maxTokens == null };
+  // Basic RC validates the fitted summary output at the pressure line.
+  // Allow a quarter of the remaining room for pricing error (at most 32K).
+  const dedicated = policy?.summarizationProvider ?? engine.config.summarizationProvider;
+  const sameModel = !dedicated || forceCurrentModel(engine.liveConfig);
+  const min = windowPressure && sameModel ? (policy?.minSummaryTokens ?? engine.config.minSummaryTokens ?? 0) : 0;
+  const minRoom = min + Math.min(32768, Math.ceil(min / 3));
+  return { implicitMax: policy?.maxTokens == null && live.maxTokens == null, minRoom };
 }
 
 // Share the exact capacity and validity checks between Basic's pressure
 // receiver, ingress and deferral. Only scan replay when the line can move.
 function effectivePressureConfig(engine, agent, defaults, base, window) {
+  if (!defaults) return engine.config;
   const budget = base.messageBudgetTokens;
-  const effective = Math.min(base.headroomTokens, Math.max(16384, Math.floor(budget * 0.15)));
-  if (defaults && budget > base.headroomTokens && base.retainTokens < base.thresholdTokens &&
+  if (budget <= 0) return engine.config;
+  const effective = Math.min(base.headroomTokens, Math.max(16384, defaults.minRoom, Math.floor(budget * 0.15)));
+  if ((windowPressure ? window : budget) > base.headroomTokens && base.retainTokens < base.thresholdTokens &&
       effective < base.headroomTokens && base.thresholdTokens < Math.floor(window * base.thresholdRatio) &&
       engine.appendOnlyGuard(agent)) {
     // Basic normally derives the output cap from headroom at construction.
