@@ -120,6 +120,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
   const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
   return {
+    ...(dock && session.header?.origin === "subagent" && { subagent: true }),
     sessionId: state.key, preset: state.preset ?? defaultPreset,
     frozen: !!state.frozen, enabled: state.enabled !== false, activeTokens, peakTokens: state.peakTokens,
     savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,

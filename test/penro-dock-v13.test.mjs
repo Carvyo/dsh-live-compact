@@ -638,6 +638,104 @@ test("the cold dock uses host pressure, stays read-only and switches to live cou
   client.unmount();
 });
 
+test("a missing ownership probe cannot show a fallback pill for an unmanaged child", async () => {
+  const client = clientHarness();
+  const id = "child-a";
+  const props = { sessionId: id, useSession: select => select({ sessionId: id, running: true,
+    subagent: { address: { childSessionId: id, parentSessionId: "parent", mode: "continuable" } } }),
+    useProjection: name => name === "contextPressure" ? { projectedTokens: 12345, contextWindow: 512000 } : undefined };
+  client.render(props);
+  client.respond(0, unmanaged(id));
+  await client.flush();
+  assert.equal(client.tree(), null);
+  for (const code of [404, 500]) {
+    client.tick();
+    client.respond(client.requests.length - 1, {}, code);
+    await client.flush();
+    assert.equal(client.tree(), null);
+    assert.deepEqual([...client.timers.values()].map(timer => timer.ms), [8000]);
+  }
+  client.tick();
+  client.respond(3, snapshot(id, { activeTokens: 8000 }));
+  await client.flush();
+  assert.ok(client.tree());
+  assert.equal(all(client.tree(), n => n.props.role === "dialog").length, 0);
+  client.unmount();
+});
+
+test("a confirmed child keeps a projection-only pill on missing status but never invents compression totals", async () => {
+  const client = clientHarness({ language: "zh" });
+  const id = "child-a";
+  const props = { sessionId: id, useSession: select => select({ sessionId: id, running: false, subagent: {
+    address: { childSessionId: id, parentSessionId: "root", mode: "continuable" } } }),
+    useProjection: key => key === "contextPressure" ? { projectedTokens: 14123, contextWindow: 512000 } :
+      key === "tokenUsage" ? { uncachedInputTokens: 600, cacheReadTokens: 8800, cacheWriteTokens: 600 } : undefined };
+  client.render(props);
+  client.respond(0, { error: "Session not found" }, 404);
+  await client.flush();
+  assert.match(textOf(client.tree()), /子代理统计/);
+  const preview = await openPanel(client);
+  assert.match(textOf(preview), /14.1K.*512K/);
+  assert.match(textOf(preview), /8.8K.*10K/);
+  assert.match(textOf(preview), /88%/);
+  assert.doesNotMatch(textOf(preview), /首步命中|处理次数|暂停压缩|高级设置|预计节省/);
+  client.tick();
+  client.respond(1, snapshot(id));
+  await client.flush();
+  assert.match(textOf(client.tree()), /处理次数/);
+  assert.ok(button(client.tree(), "暂停压缩"));
+  client.tick();
+  client.respond(2, {}, 403);
+  await client.flush();
+  assert.equal(client.tree(), null);
+  client.tick();
+  client.respond(3, {}, 500);
+  await client.flush();
+  assert.equal(client.tree(), null);
+  client.tick();
+  client.respond(4, { sessionId: id, showStatusPill: false });
+  await client.flush();
+  assert.equal(client.tree(), null);
+  assert.ok(client.requests.every(r => !r.options.method && r.url.includes("sessionId=" + id)));
+  client.unmount();
+});
+
+test("child navigation rejects stale identities and projection errors do not spin or fabricate a hit", async () => {
+  const client = clientHarness({ language: "zh" });
+  const id = "child-a";
+  const props = (childSessionId = id, mode = "continuable") => ({ sessionId: id,
+    useSession: select => select({ sessionId: id, subagent: { address: { childSessionId, parentSessionId: "parent", mode } } }),
+    useProjection: name => name === "tokenUsage" ? { uncachedInputTokens: 50, cacheReadTokens: 0 } : undefined });
+  client.render(props("parent"));
+  assert.equal(client.requests.length, 0);
+  client.render(props());
+  client.respond(0, {}, 500);
+  await client.flush();
+  await openPanel(client);
+  assert.match(textOf(client.tree()), /DSH 累计用量/);
+  const hostPanel = all(client.tree(), node => node.props["data-live-compact-popover"])[0];
+  assert.doesNotMatch(textOf(hostPanel), /0%|处理次数|暂停压缩|高级设置/);
+  client.tick();
+  const last = client.requests.at(-1);
+  client.render(props("other"));
+  assert.equal(last.options.signal.aborted, true);
+  client.respond(1, snapshot(id));
+  await client.flush();
+  assert.equal(client.tree(), null);
+  client.unmount();
+});
+
+test("a projected one-shot child remains read-only even with a writable controller", async () => {
+  const client = clientHarness({ language: "zh", portal: false });
+  client.render({ ...liveProps(), useProjection: name => name === "subagent" ? { mode: "one-shot" } : undefined });
+  client.respond(0, snapshot());
+  await client.flush();
+  const panel = await openPanel(client);
+  assert.match(textOf(panel), /子代理统计.*单次任务/);
+  assert.doesNotMatch(textOf(panel), /暂停压缩|高级设置/);
+  client.unmount();
+});
+
 test("hidden documents pause polling and unavailable sessions hide the pill", async () => {
   const client = await readyClient();
   client.document.hidden = true;

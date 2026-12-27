@@ -25,6 +25,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     cold: "待恢复", restoring: "正在恢复统计",
     coldHint: "当前只显示历史会话。发送消息后可查看累计统计和调整压缩设置。",
     restoringHint: "正在恢复累计统计，可以继续发送消息。",
+    childHistory: "子代理统计", childViewOnly: "只读统计",
+    hostCache: "累计缓存命中率", hostUsage: "DSH 累计用量",
+    hostHint: "当前仅显示这个子代理的 DSH 统计。压缩明细可用后会自动显示。",
+    continuable: "可继续", singleTask: "单次任务",
     sessionTotals: "本会话累计",
     breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
     preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
@@ -48,6 +52,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     cold: "Stored session", restoring: "Restoring statistics",
     coldHint: "This session is in history view. Send a message to load its totals and compression controls.",
     restoringHint: "Restoring session totals. You can keep sending messages.",
+    childHistory: "Subagent statistics", childViewOnly: "Read-only statistics",
+    hostCache: "Total cache hit rate", hostUsage: "DSH usage",
+    hostHint: "Only this subagent’s DSH statistics are available. Compression details will appear when available.",
+    continuable: "Continuable", singleTask: "One-shot",
     sessionTotals: "Session total",
     breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
     preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
@@ -68,6 +76,18 @@ function registerLiveCompactPill(ctx, require, scope) {
   if (ctx.locale?.register) ctx.effect(() => ctx.locale.register(locale, { zh, en }), "live-compact: dock dictionary");
 
   const layers = "M12 2.5 22 8l-10 5.5L2 8z M2 12l10 5.5L22 12 M2 16l10 5.5L22 16";
+  // DSH exposes disjoint input buckets. Never use cumulative usage to
+  // infer individual steps, compaction counts or savings.
+  function hostReading(usage) {
+    const parts = [usage?.uncachedInputTokens, usage?.cacheReadTokens, usage?.cacheWriteTokens];
+    if (!parts.every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+    const input = parts[0] + parts[1] + parts[2];
+    if (!Number.isSafeInteger(input) || !input) return null;
+    const read = parts[1], tenths = Math.round(1000 * read / input);
+    const rate = read > 0 && !tenths ? "<0.1%" : read < input && tenths === 1000 ? ">99.9%" : tenths / 10 + "%";
+    return { read, input, rate };
+  }
+
   function icon(path, size = 14) {
     return h("svg", { width: size, height: size, viewBox: "0 0 24 24", "aria-hidden": true, focusable: false,
       style: { display: "block", flex: "none" }, fill: "none", stroke: "currentColor", strokeWidth: 2,
@@ -103,6 +123,11 @@ function registerLiveCompactPill(ctx, require, scope) {
       box-shadow: var(--dsw-elevation-prominent);
       color: var(--dsw-alias-label-secondary); font: 12px/18px var(--dsw-font-family, sans-serif);
       font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+    }
+    .lc-dock-panel[data-lc-child] {
+      background-color: var(--dsw-alias-bg-base, Canvas);
+      background-image: linear-gradient(var(--dsw-specific-menu, transparent), var(--dsw-specific-menu, transparent));
+      backdrop-filter: none;
     }
     .lc-dock-panel .lc-row { display: flex; align-items: center; justify-content: space-between; gap: 8px }
     .lc-dock-panel .lc-heading { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--lc-fg) }
@@ -155,8 +180,27 @@ function registerLiveCompactPill(ctx, require, scope) {
   }
 
   function LiveCompactPill(props) {
-    const id = typeof props?.sessionId === "string" ? props.sessionId : "";
     const running = typeof props?.useSession === "function" ? Boolean(props.useSession((s) => s?.running)) : false;
+    const address = typeof props?.useSession === "function" ? props.useSession((s) => s?.subagent?.address) : null;
+    const selectedId = typeof props?.useSession === "function" ? props.useSession(s => s?.sessionId) : null;
+    const identity = typeof props?.useProjection === "function" ? props.useProjection("subagent") : undefined;
+    // During a navigation neither an outgoing address nor its pending reply
+    // may be used for the incoming composer (including embedded conversations).
+    const id = typeof props?.sessionId === "string" && (!selectedId || selectedId === props.sessionId) &&
+      (!address?.childSessionId || address.childSessionId === props.sessionId) &&
+      address?.parentSessionId !== props.sessionId ? props.sessionId : "";
+    const mode = address?.mode ?? identity?.mode;
+    const child = mode === "continuable" || mode === "one-shot" || mode === "unknown";
+    const oneShot = mode === "one-shot" || mode === "unknown";
+    const instance = React.useId?.() ?? "";
+    const [seat, setSeat] = useState(null);
+    // Read-only subagents replace the composer. DSH keeps the original dock
+    // mounted but hidden there. Use only that conversation's own composer seat.
+    const anchor = useCallback((node) => {
+      const here = node?.closest?.("[data-composer-seat]");
+      const owner = here?.closest?.("[data-conversation-session]");
+      setSeat(owner?.getAttribute("data-conversation-session") === id ? here : null);
+    }, [id]);
     const usage = typeof props?.useProjection === "function" ? props.useProjection("tokenUsage") : undefined;
     const pressure = typeof props?.useProjection === "function" ? props.useProjection("contextPressure") : undefined;
     const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
@@ -164,6 +208,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     const [data, setData] = useState(null);
     const restoring = sameStatus(data, id) && data.restoring === true;
     const preview = restoring || (sameStatus(data, id) && data.cold === true);
+    const childView = child || data?.subagent === true || data?.storedChild === true;
+    const hostOnly = childView && data?.cold === true && !data.inspectStored;
+    const restrictChild = childView && mode !== "continuable";
+    const denied = useRef(null);
     const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
     const unmanaged = hidden && data.managed === false;
     const [open, setOpen] = useState(false);
@@ -186,6 +234,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     }, []);
 
     useEffect(() => {
+      denied.current = null;
       setData(null);
       setOpen(false);
       setConfirming(false);
@@ -208,23 +257,35 @@ function registerLiveCompactPill(ctx, require, scope) {
       const request = { id, generation: ++generation.current,
         controller: typeof AbortController === "function" ? new AbortController() : null };
       poll.current = request;
+      const current = () => poll.current === request && generation.current === request.generation && currentId.current === id;
+      const missing = () => {
+        // A failed probe is not evidence that this plugin owns the child again.
+        if (!current() || unmanaged) return;
+        setData(child && denied.current !== id ? { sessionId: id, cold: true, projectionOnly: true } : null);
+      };
       try {
         const response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id), {
           credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
           ...(request.controller ? { signal: request.controller.signal } : {}),
         });
         if (!response.ok) {
-          if ([401, 403, 404].includes(response.status) && poll.current === request && currentId.current === id) setData(null);
+          if (current() && [401, 403].includes(response.status)) {
+            denied.current = id;
+            setData(null);
+            setOpen(false);
+          } else if (response.status === 404 || (child && response.status >= 500)) missing();
           return;
         }
         const status = await response.json();
-        if (poll.current === request && generation.current === request.generation && currentId.current === id && sameStatus(status, id)) {
+        if (current() && sameStatus(status, id)) {
+          denied.current = null;
           setData(status);
         }
-      } catch { /* Polls recover on the next projection, timer, or visibility update. */ }
+      } catch { if (child && !request.controller?.signal.aborted) missing(); }
       finally { if (poll.current === request) poll.current = null; }
-    }, [id]);
+    }, [id, child]);
 
+    useEffect(() => cancelPoll, [child, cancelPoll]);
     useEffect(() => { load(); }, [load, running, usageKey]);
     useEffect(() => {
       if (!id || (hidden && !unmanaged)) return;
@@ -309,7 +370,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     }, [shown, busy]);
 
     const sendAction = useCallback(async (payload) => {
-      if (!id || action.current) return;
+      if (!id || action.current || restrictChild || preview) return;
       cancelPoll();
       const request = { id, controller: typeof AbortController === "function" ? new AbortController() : null };
       action.current = request;
@@ -341,9 +402,9 @@ function registerLiveCompactPill(ctx, require, scope) {
       } finally {
         if (action.current === request) { action.current = null; setBusy(false); }
       }
-    }, [id, cancelPoll]);
+    }, [id, cancelPoll, restrictChild, preview]);
 
-    if (!id || hidden || !sameStatus(data, id)) return null;
+    if (!id || hidden || !sameStatus(data, id) || (data.projectionOnly && !child)) return null;
     const disabled = data.enabled === false;
     const t = props.t ?? ((key) => en[key]);
     const alert = error ? h("div", { role: "alert" }, t(error.key)) : null;
@@ -354,8 +415,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     const windowSize = preview ? pressure?.contextWindow : data.window;
     const windowTokens = finite(windowSize) && windowSize > 0 ? windowSize : null;
     const usageRatio = finite(activeTokens) && windowTokens ? activeTokens / windowTokens : null;
-    const previewLabel = t(restoring ? "restoring" : "cold");
-    const pillText = preview ? (finite(activeTokens) ? tokens(activeTokens) : t("title")) + " · " + previewLabel :
+    const title = t(childView ? "childHistory" : "title");
+    const host = hostOnly && hostReading(usage);
+    const previewLabel = t(restoring ? "restoring" : childView ? "childHistory" : "cold");
+    const pillText = preview ? (finite(activeTokens) ? tokens(activeTokens) + " · " : childView ? "" : t("title") + " · ") + previewLabel :
       tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
       " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (disabled ? " · " + t("disabled") : data.frozen ? " · " + t("frozen") : "");
     const description = preview ? pillText : [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
@@ -371,20 +434,27 @@ function registerLiveCompactPill(ctx, require, scope) {
     ];
     const total = layersByCount.every(([, n]) => Number.isSafeInteger(n) && n >= 0)
       ? layersByCount.reduce((sum, [, n]) => sum + n, 0) : null;
-    const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id);
+    const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id) + instance;
     const row = (label, value) => h("div", { className: "lc-row" },
       h("span", null, label), h("span", { className: "lc-value" }, value));
     const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
     const panelNode = open && position ? h("div", {
-      ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": t("title"), className: "lc-dock-panel",
-      "data-live-compact-popover": "true", style: position,
+      ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": title, className: "lc-dock-panel",
+      "data-live-compact-popover": "true", "data-lc-child": childView ? "" : undefined, style: position,
     },
+    childView && h("div", { className: "lc-row", style: { marginBottom: 9 } },
+      h("span", { className: "lc-heading" }, title),
+      h("span", { className: "lc-muted" }, t(hostOnly ? "hostUsage" : mode === "one-shot" ? "singleTask" :
+        restrictChild || preview || data.readOnly ? "childViewOnly" : "continuable"))),
     preview ? h("div", { className: "lc-section lc-section-first" },
       finite(activeTokens) && row(t("window"), h("span", null, tokenValue(activeTokens),
         windowTokens && h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
       bar(usageRatio, "var(--lc-accent)"),
+      host && h("div", { style: { marginTop: 8 } },
+        row(t("cache"), h("span", null, tokenValue(host.read), " / ", tokenValue(host.input))),
+        row(t("hostCache"), host.rate)),
       h("div", { className: "lc-muted", role: "status", style: { marginTop: 8 } },
-        t(restoring ? "restoringHint" : "coldHint"))) : h(React.Fragment ?? "div", null,
+        t(hostOnly ? "hostHint" : restoring ? "restoringHint" : "coldHint"))) : h(React.Fragment ?? "div", null,
     data.frozen ? h("div", { role: "status", style: { marginTop: 8 } }, t("paused")) : null,
     !inlineError && alert,
     h("div", { className: "lc-section lc-section-first" },
@@ -411,6 +481,7 @@ function registerLiveCompactPill(ctx, require, scope) {
               key === "native" ? null : "L" + (index + 1) + " ", t(key)),
             h("td", null, count(n)), h("td", null, key === "native" ? "—" : tokenValue(data.savedByLayer?.[key]))))))),
     h("div", { className: "lc-section" },
+      restrictChild ? h("span", { className: "lc-muted" }, t("childViewOnly")) :
       confirming && !data.frozen ? h("div", { className: "lc-confirm", role: "group", "aria-label": t("prompt") },
         t("prompt"),
         h("div", { className: "lc-row" },
@@ -453,17 +524,21 @@ function registerLiveCompactPill(ctx, require, scope) {
               h("span", { id: panelId + "-disable-hint" }, t("disableHint"))),
             inlineError && alert)))))) : null;
 
-    return h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
+    const pill = h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
       style: { display: "inline-flex", minWidth: 0, maxWidth: "100%",
         fontSize: "calc(var(--dsh-content-font-size-secondary, 13px) - 1px)",
         lineHeight: "calc(20px + var(--dsh-content-font-delta-secondary, 0px))" } },
     h("style", null, styles),
     h("button", { ref: trigger, type: "button", className: "lc-dock-trigger", "data-frozen": disabled || !!data.frozen,
       "aria-haspopup": "dialog", "aria-controls": panelId, "aria-expanded": open,
-      "aria-label": t("title") + ": " + description, title: t("open") + " · " + description,
+      "aria-label": title + ": " + description, title: (childView ? title : t("open")) + " · " + description,
       onClick: () => setOpen((value) => !value) },
       icon(layers), h("span", null, pillText)),
     panelNode && typeof createPortal === "function" && typeof document !== "undefined" ? createPortal(panelNode, document.body) : panelNode);
+    if (!oneShot || typeof createPortal !== "function") return pill;
+    const local = seat?.closest?.("[data-conversation-session]")?.getAttribute("data-conversation-session") === id;
+    return h(React.Fragment ?? "div", null, h("span", { hidden: true, ref: anchor }),
+      local ? createPortal(h("div", { style: { display: "flex", justifyContent: "center", paddingBlock: 4 } }, pill), seat) : pill);
   }
 
   const Component = typeof React.memo === "function" ? React.memo(LiveCompactPill) : LiveCompactPill;
