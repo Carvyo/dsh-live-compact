@@ -513,7 +513,8 @@ test("recovered capacity: reclaim only a verified dead sibling while keeping the
   const missing = plant(f, "unknown/cut-3-11111111.txt", 80);
   const current = plant(f, "mine/raw-1111111111111111.txt", 80);
   const preserved = plant(f, "old/cut-4-11111111.txt", 80);
-  const pending = plant(f, "old/cut-5-11111111.txt", 80);
+  const pending = plant(f, "writing/cut-5-11111111.txt", 80);
+  writeFileSync(join(f.dir, "writing", "owner"), String(pid));
   writeFileSync(pending + ".pending", "1");
   const saved = backup(f, 200, { protectPaths: [preserved] });
   assert.equal(statSync(saved.file).size, 200);
@@ -573,7 +574,7 @@ test("recovered capacity: a changed token on the same claim inode revokes author
   const { pid, fence } = deadFence(t, f);
   const file = plant(f, "retired/cut-1-11111111.txt", 950);
   writeFileSync(join(f.dir, "retired", "owner"), String(pid));
-  const claim = join(f.dir, ".spine-rotation.claim-" + JSON.parse(fence).id);
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
   const peer = `${process.pid}:${"b".repeat(48)}\n`;
   withShadowRoot(f.dir, () => {
     writeFileSync(claim, peer);
@@ -640,7 +641,7 @@ test("recovered capacity: a foreign same-PID claim does not grant recovery", t =
   const f = fixture(t);
   configure(t, f, false);
   const { fence } = deadFence(t, f);
-  const claim = join(f.dir, ".spine-rotation.claim-" + JSON.parse(fence).id);
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
   const peer = `${process.pid}:${"b".repeat(48)}\n`;
   writeFileSync(claim, peer);
   assert.throws(() => withShadowRoot(f.dir, () => assert.fail("no proof of peer death")), { code: "ESHADOWBUSY" });
@@ -653,7 +654,7 @@ test("recovered capacity: terminating a managed worker releases only its exact c
   configure(t, f, false);
   const { fence } = deadFence(t, f);
   const token = "b".repeat(48);
-  const claim = join(f.dir, ".spine-rotation.claim-" + JSON.parse(fence).id);
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
   writeFileSync(claim, `${process.pid}:${token}\n`);
   assert.equal(recoverTimedOutShadowWorker(f.dir, "c".repeat(48)), false);
   assert.equal(existsSync(claim), true);
