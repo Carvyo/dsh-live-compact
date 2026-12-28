@@ -35,7 +35,7 @@ async function ingressTask(payload) {
   if (!managed || shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) return false;
   if (payload.operation === "ingress-metrics") {
     const { details } = payload;
-    const recorded = appendDecisionResult(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
+    const recorded = appendDecisionResult(shadow, { sid, ...details, kind: "ingress-offload" });
     recordHybridStats(shadow, "ingressOffloadCount", details.ingressSavedTokens);
     return recorded;
   }

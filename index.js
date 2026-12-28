@@ -86,14 +86,13 @@ function observeDecisionWrite(engine, root, result) {
     }
     return true;
   }
-  if (result?.reason !== "decision-capacity" && result?.reason !== "decision-shared-capacity") return false;
+  if (result?.reason !== "decision-capacity") return false;
   if (blockedDecisionLogs.get(owner) === root) return false;
   blockedDecisionLogs.set(owner, root);
   const { reason, used, cap } = result;
   appendMaintenanceStatus(root, { phase: "decision-log", result: "blocked", reason, used, cap });
   try {
-    const detail = reason === "decision-shared-capacity" ? "共享保护下无法回收会话备份。" : "";
-    engine.ctx.logger?.warn?.(`Live Compact: ${reason}，决策日志暂停写入（已用 ${used}，上限 ${cap} 字节）。${detail}请检查备份容量与归档占用。`);
+    engine.ctx.logger?.warn?.(`Live Compact: ${reason}，单条决策记录 ${used} 字节超过日志上限 ${cap}，已跳过该条。`);
   } catch { /* Diagnostics cannot make maintenance fail. */ }
   return false;
 }
@@ -3159,10 +3158,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           shadowFileIdentity(pair.file) === pair.fileId && shadowFileIdentity(pair.meta) === pair.metaId,
         // Stage a write without dispatching it. Only the adopting hook may commit.
         record: (details) => {
-          const protection = this.shadowProtection(state, session);
-          protection.protectPaths.push(pair.file, pair.meta);
           const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
-          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
+          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details })
             .then(result => {
               if (this.disposed || shadow !== shadowDirectory() || cap !== shadowMaxBytes()) return;
               if (!result) warn();
@@ -3179,10 +3176,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
-    const session = liveAgentOf(state)?.session;
     const shadow = shadowDirectory();
-    return observeDecisionWrite(this, shadow,
-      appendDecisionResult(shadow, { sid: key, ...record }, this.shadowProtection(state, session)));
+    return observeDecisionWrite(this, shadow, appendDecisionResult(shadow, { sid: key, ...record }));
   }
 
   shadowProtection(state, session, cardRawPaths = []) {
