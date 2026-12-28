@@ -14,6 +14,7 @@ import {
   tightenShadow, verifyWindowsSddlDacl, win32Tool, writeShadowFile,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { withRecoveryClock } from "./helpers/recovery-clock.mjs";
 
 const SID = "S-1-5-21-100-200-300-1001";
 const ENV = { SystemRoot: "D:\\WinX", Path: "untrusted-path" };
@@ -157,7 +158,7 @@ test("large recovered surfaces refuse prune before per-file ACL work", (t) => {
   assert.equal(f.actions.length, 0, "large recovery must fail closed without per-file ACL work");
 });
 
-test("recovery entry secures the existing session directory once, not each raw file", (t) => {
+test("recovery entry secures the existing session directory once, not each raw file", async (t) => {
   const f = fixture(t);
   const previous = process.env.SPINE_SHADOW_DIR;
   process.env.SPINE_SHADOW_DIR = f.dir;
@@ -176,8 +177,12 @@ test("recovery entry secures the existing session directory once, not each raw f
   const engine = Object.create(Spine.prototype);
   engine.rawSeen = new Map();
   engine.surfaceToolIds = () => [toolCallId];
-  engine.recoverVisibleRaw(session, f.access);
-  assert.equal(engine.rawSeen.get(`${session.id}\0${toolCallId}`).ok, true);
+  // Concurrent suites create siblings in the shared temp directory. Keep
+  // the session and shadow root checks real, isolating only ancestor clocks.
+  await withRecoveryClock(t, dir, toolCallId, 0, () => engine.recoverVisibleRaw(session, f.access));
+  const recovered = engine.rawSeen.get(`${session.id}\0${toolCallId}`);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.sha256, contentHash(text));
   assert.deepEqual(f.actions.map(({ kind }) => kind), ["dir"], "recovery should recheck only the session directory ACL");
 });
 
