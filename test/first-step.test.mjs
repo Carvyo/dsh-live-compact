@@ -131,6 +131,20 @@ test("first step: do not transfer an admitted batch to a reopened session with t
   assert.deepEqual((await preStep(x, batch)).messages, [rules, skills, task, runtime, time]);
 });
 
+test("first step: a new agent can take over the same session while the previous callback is pending", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const successor = { ...x.agent };
+  const result = await preStep(x, async () => {
+    await Promise.resolve();
+    x.engine.stateFor(successor, { created: true });
+    return batch;
+  });
+  assert.equal(result, batch);
+  // Looking up the outgoing agent must not bind it back to the session.
+  const next = await preStep(x, batch, { agent: successor });
+  assert.deepEqual(next.messages, [rules, skills, task, runtime, time]);
+});
+
 test("first step: restoring under a disabled preset preserves actual zero reads in the dock only", async t => {
   const x = await setup(t, { firstStepPrefix: true, localCut: false, stageFold: false });
   await request(x, 1, 1, task, [rules, runtime, skills, time], { inputTokens: 12157, cacheReadTokens: 0 });
