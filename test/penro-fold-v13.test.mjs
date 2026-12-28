@@ -104,6 +104,36 @@ test("#240 a late system update requires a fresh grant for earlier work", async 
   await assert.rejects(x.context({ action: "fold", changes: [{ start_id: id, text: "obsolete grant" }] }, outer.exec),
     /No current fold notice|Protected or stale range/);
   outer.finish();
+  x.end();
+  x.begin("Review with the new instructions");
+  x.notice(urgent);
+  assert.ok(x.controller().grant?.spans.has(id), "a fresh notice may authorize the earlier work again");
+});
+
+test("#240 trailing SDK updates keep one completed range without bypassing reasoning protection", async t => {
+  const x = await setup(t);
+  beginWithSystem(x);
+  x.round("work-a", sourceText("prior evidence A"));
+  x.round("work-b", sourceText("prior evidence B"));
+  const last = [appendSection(x, "SDK update one"), appendSection(x, "SDK update two")];
+  x.end();
+  x.begin("Continue");
+  x.engine.liveConfig = { appendOnlyReasoningGuard: "on" };
+  assert.equal(x.notice(urgent).messages.length, 0);
+  assert.equal(x.controller().grant, null);
+  x.engine.liveConfig = {};
+  const notice = x.notice(urgent).messages.at(-1).content[0].text;
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  assert.ok(notice.includes(ids.join("..")));
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [{ start_id: ids[0], end_id: ids[1], text: "Done" }] }, outer.exec);
+  outer.finish();
+  assert.equal(folded.length, 1);
+  assert.equal(loadArchive(x.session, folded[0]).record.messages.length, 4);
+  for (const event of last) assert.ok(x.session.surface.nodes.includes(event.seq));
+  const saved = await persist(x);
+  await saved.reopen();
 });
 
 test("v13: an urgent work-only notice supersedes a prior fold-only grant", async t => {
