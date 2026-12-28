@@ -1148,7 +1148,8 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
-  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false, onMainThreadReclaim };
+  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
+    ingress: payload.operation === "ingress", onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
@@ -3212,6 +3213,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (evidence && current()) return evidence;
     } catch { /* An unavailable historical hint must not fail the original read or step. */ }
     finally { clearTimeout(timer); }
+  }
+
+  pendingIngressWrites() {
+    const entry = shadowWorkers.get(String(shadowDirectory()));
+    if (!entry || entry.retired || entry.timedOut) return;
+    // Only dispatched saves can own the lock. Their receipts free slots
+    // before waking the caller, which then checks for a newly dispatched save.
+    const saves = [...entry.pending.values()].filter(task => task.ingress);
+    if (saves.length) return Promise.allSettled(saves.map(task => task.promise));
   }
 
   // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.

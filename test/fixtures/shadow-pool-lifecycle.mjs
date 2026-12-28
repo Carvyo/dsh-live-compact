@@ -41,7 +41,7 @@ class HeldWorker extends FakeWorker {
     const { id, payload } = this.posts[index];
     enter(`HeldWorker.acknowledge(${index}) ${payload.operation}`);
     const reply = await this.replies.get(id).promise;
-    assert.equal(reply.ok, true);
+    assert.equal(reply.ok, true, `${payload.operation} ${index}: ${reply.error?.code ?? "worker failed"}`);
     assert.ok(reply.result);
     this.emit("message", reply);
   }
@@ -212,6 +212,7 @@ try {
     assert.match((await preview).content[0].text, /shadow:ingress:first/);
     const metrics = pendingIngressMetrics();
     assert.ok(metrics);
+    const recallsBefore = owner.engine.stateFor(owner.agent).recallCount ?? 0;
     const read = owner.context({ action: "read", target: "ingress:first#L1-L1" });
     const queued = saveArchive(owner, active, "ingress:queued");
     assert.equal(active.posts.length, 2);
@@ -230,6 +231,11 @@ try {
     assert.equal(pendingIngressMetrics(), metrics);
     if (held) {
       await active.acknowledge(2);
+      // The queued writer may already own the lock when the metrics receipt
+      // wakes the reader. Keep its receipt held through a full event-loop turn.
+      await tick();
+      assert.equal(owner.engine.stateFor(owner.agent).recallCount ?? 0, recallsBefore,
+        "recall must not write decisions while a later ingress is still pending");
       await active.acknowledge(3);
       enter(`${scenario} queued archive`);
       assert.ok((await queued).current());
@@ -243,6 +249,7 @@ try {
     assert.equal(pendingIngressMetrics(), undefined);
     enter(`${scenario} archive read`);
     assert.equal((await read).lines[0].text, "archived line");
+    assert.equal(owner.engine.stateFor(owner.agent).recallCount, recallsBefore + 1);
     assert.equal(owner.engine.inflightSessionSaves.size, 0);
     enter(`${scenario} owner disposal`);
     await disposeOwner();
