@@ -148,12 +148,12 @@ function groupsOf(controller, session, measurement = controller.measure(session)
     const tokens = seqs.reduce((n, seq, j) => n + (prices.get(seq) ?? meter.estimateMessage(messages[j])), 0);
     const group = {
       start,
+      barrierBefore,
       end: nodes[i++],
       id: groupId(kind, start),
       kind,
       settled,
       complete: settled && pairing.before(session, start),
-      barrierBefore,
       tokens,
       seqs,
       messages,
