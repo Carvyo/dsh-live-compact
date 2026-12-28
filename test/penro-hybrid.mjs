@@ -200,6 +200,70 @@ for (const race of ["owner", "fuse", "session", "abort", "freeze", "disable"]) {
   });
 }
 
+test("decision capacity: a recovered fence warns once, preserves backups and reports resumed writes", async t => {
+  const x = await setup(t);
+  const root = shadowDirectory(), dir = sessionDir(root, x.session.id);
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  fs.mkdirSync(dir, { recursive: true });
+  const archive = join(dir, "cut-1-aaaaaaaa.txt");
+  fs.writeFileSync(archive, "x".repeat(4600));
+  const pid = 190000001, kill = process.kill;
+  t.mock.method(process, "kill", (id, signal) => {
+    if (id === pid && signal === 0) throw Object.assign(new Error("fixture dead owner"), { code: "ESRCH" });
+    return kill.call(process, id, signal);
+  });
+  const lock = join(root, ".spine-rotation.lock");
+  const holder = JSON.stringify({ v: 1, pid, id: "f".repeat(48) }) + "\n";
+  fs.writeFileSync(lock, holder);
+  const warnings = [], state = x.engine.stateFor(x.agent);
+  x.ctx.logger.warn = message => warnings.push(message);
+  const write = () => x.engine.recordDecision(state, { phase: "engine", detail: "private-fixture" });
+  for (let i = 0; i < 3; i++) assert.equal(write(), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /decision-shared-capacity/);
+  assert.equal(fs.readFileSync(archive, "utf8"), "x".repeat(4600));
+  assert.equal(fs.readFileSync(lock, "utf8"), holder);
+  assert.ok(!fs.existsSync(join(root, DECISIONS_NAME)));
+  process.env.SPINE_SHADOW_MAX_BYTES = "9000";
+  assert.equal(write(), true);
+  assert.equal(write(), true);
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  assert.equal(write(), false);
+  assert.equal(warnings.length, 2);
+  const log = fs.readFileSync(join(root, "spine-maintenance.jsonl"), "utf8");
+  const events = log.trim().split("\n").map(JSON.parse).filter(r => r.phase === "decision-log");
+  assert.deepEqual(events.map(r => r.result), ["blocked", "resumed", "blocked"]);
+  assert.equal(events[0].used, 4600);
+  assert.equal(events[0].cap, 4096);
+  assert.doesNotMatch(warnings.join("") + log, /private-fixture|ffffffffffff/);
+});
+
+test("decision capacity: a failed worker metric cannot be mistaken for a successful write", async t => {
+  const x = await setup(t);
+  x.begin();
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  const warnings = [];
+  x.ctx.logger.warn = message => warnings.push(message);
+  const receipt = await x.engine.saveIngressAsync(x.agent, { target: "ingress:test", body: "fixture", extra: {} });
+  assert.ok(receipt?.current());
+  const commit = receipt.record({ phase: "engine", ingressSavedTokens: 2, payload: "x".repeat(5000) });
+  await commit();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /decision-capacity/);
+  assert.doesNotMatch(warnings[0], /xxx/);
+  assert.ok(receipt.current());
+});
+
 test("hybrid: immediate raw capture retains the adopted preview before metrics rotate the root", async t => {
   const x = await setup(t);
   x.begin();

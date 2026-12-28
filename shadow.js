@@ -2763,7 +2763,13 @@ export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
-export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO = {} } = {}) {
+// Preserve the boolean API for callers that only need admission. The engine
+// also needs to distinguish a capacity refusal from a transient lock error.
+export function appendDecision(dir, record, options) {
+  return appendDecisionResult(dir, record, options) === true;
+}
+
+export function appendDecisionResult(dir, record = {}, { protectPaths = [], rotationIO = {} } = {}) {
   try {
     if (!existsSync(dir)) return false;
     const body = `${JSON.stringify({
@@ -2797,13 +2803,18 @@ export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO
           sessionKey: record.sid || record.sessionId || "default",
           cap,
         });
-        if (!rotation.ok || rotation.oversize) return false;
+        if (rotation.failed || rotation.reason) return false;
+        if (!rotation.ok || rotation.oversize) return {
+          reason: !rotation.oversize && rotationScope.guard?.owned === false
+            ? "decision-shared-capacity" : "decision-capacity",
+          used: rotation.used, cap,
+        };
         decisionRotationAt.set(rotationKey, now);
         knownUsage = rotation.used;
         decisionUsageBytes.set(rotationKey, knownUsage);
         try { decisionUsageMtime.set(rotationKey, statSync(rotationKey).mtimeMs); } catch {}
       } else if (Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
-        return false;
+        return { reason: "decision-capacity", used: knownUsage, cap };
       }
       if (existsSync(path)) {
         const beforeOpen = lstatSync(path, { bigint: true });

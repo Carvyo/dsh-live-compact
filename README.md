@@ -759,6 +759,8 @@ dsh-live-compact economics --prices=2,0.5,2.5,6 --calls=8
 
 `spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
 
+当归档容量不足导致决策日志无法写入时，首次拒写会给出 `decision-capacity` 警告。若共享或恢复保护阻止回收，标记为 `decision-shared-capacity`。可在 `spine-maintenance.jsonl` 查看 `phase=decision-log` 的 `blocked` 和 `resumed`：只在进入受阻状态或再次成功写入时记录。容量恢复后下一次正常写入会自动恢复记录，受阻期间的统计不会补写。保留锁及会话备份保护，不会为了写日志强制接管锁。
+
 `dsh-live-compact stats` 中的 `saved` 是小切前后减少的 token，`rewrite` 是需要重写的后缀估算。两者都不能直接换算成计费节省。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀记录，累计计数在 `spine-stats.json`。
 
 从 1.1.22 起，逐刀记录的 `trigger` 区分 `mid-turn`（轮中）和 `turn-end`（轮末）。轮中的 `stepEndSeq` 对应本次触发的步骤结束事件，可与 `spine-decisions.jsonl` 对照。判断是否影响当前任务，还要核对同轮是否有后续模型调用和用量回执。历史记录缺少这些字段时，不能据此推断触发阶段。

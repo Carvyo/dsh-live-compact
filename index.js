@@ -35,7 +35,7 @@ import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradi
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
-  appendDecision,
+  appendDecisionResult,
   appendMaintenanceStatus,
   clearSessionCutPending,
   directoryIdentity,
@@ -73,6 +73,30 @@ import { loadSummaryProfile } from "./summary-profile.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
+
+// Report a transition outside the rotation lock. Never write the failed
+// decision back into its own log, or include a session path or record body.
+const blockedDecisionLogs = new WeakMap();
+function observeDecisionWrite(engine, root, result) {
+  const owner = engine[cordisOriginal] ?? engine;
+  if (result === true) {
+    if (blockedDecisionLogs.get(owner) === root) {
+      blockedDecisionLogs.delete(owner);
+      appendMaintenanceStatus(root, { phase: "decision-log", result: "resumed" });
+    }
+    return true;
+  }
+  if (result?.reason !== "decision-capacity" && result?.reason !== "decision-shared-capacity") return false;
+  if (blockedDecisionLogs.get(owner) === root) return false;
+  blockedDecisionLogs.set(owner, root);
+  const { reason, used, cap } = result;
+  appendMaintenanceStatus(root, { phase: "decision-log", result: "blocked", reason, used, cap });
+  try {
+    const detail = reason === "decision-shared-capacity" ? "共享保护下无法回收会话备份。" : "";
+    engine.ctx.logger?.warn?.(`Live Compact: ${reason}，决策日志暂停写入（已用 ${used}，上限 ${cap} 字节）。${detail}请检查备份容量与归档占用。`);
+  } catch { /* Diagnostics cannot make maintenance fail. */ }
+  return false;
+}
 
 function startMaintenanceStatus(state, turn, turnEndSeq, stepEndSeq) {
   const hasTurn = Number.isSafeInteger(turn) && turn >= 0;
@@ -3139,7 +3163,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           protection.protectPaths.push(pair.file, pair.meta);
           const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
           return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
-            .then((ok) => { if (!ok) warn(); }, warn);
+            .then(result => {
+              if (this.disposed || shadow !== shadowDirectory() || cap !== shadowMaxBytes()) return;
+              if (!result) warn();
+              else observeDecisionWrite(this, shadow, result);
+            }, warn);
         },
       };
     } finally {
@@ -3152,7 +3180,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
     const session = liveAgentOf(state)?.session;
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, this.shadowProtection(state, session));
+    const shadow = shadowDirectory();
+    return observeDecisionWrite(this, shadow,
+      appendDecisionResult(shadow, { sid: key, ...record }, this.shadowProtection(state, session)));
   }
 
   shadowProtection(state, session, cardRawPaths = []) {
