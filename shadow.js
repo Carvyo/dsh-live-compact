@@ -2175,7 +2175,11 @@ function readClaim(path, update) {
         accessIdentity(after) !== identity || after.size !== st.size || after.ctimeNs !== st.ctimeNs) return;
     const text = buffer.toString("utf8", 0, count);
     const record = { path, identity, next: st.dev + "-" + st.ino, text, ...parseProcessToken(text) };
-    return update ? update(record, fd) : record;
+    const result = update ? update(record, fd) : record;
+    const handle = fd;
+    fd = undefined;
+    closeSync(handle);
+    return result;
   } catch {
     return;
   } finally {
@@ -2215,30 +2219,36 @@ function publishRecoveryClaim(path, access) {
   if (!registerActiveLinklessWrite(intentId, rotationOwner))
     throw coordinationError(new Error("shadow active linkless write table is saturated"));
   let intent, fd, identity;
-  let published = false, unlinked = false;
+  let needsIntent = false;
   try {
     intent = createPerWriterWxMarker(path, access, rotationOwner, intentId);
     fd = openSync(path, "wx", 0o600);
+    needsIntent = true;
     identity = shadowFileIdentity(path, fd);
     if (!identity) throw coordinationError(new Error("unverified rotation claim"));
     tightenCreatedShadow(path, fd, access);
     writeFileSync(fd, process.pid + ":" + rotationOwner + "\n");
     fsyncSync(fd);
-    published = true;
+    needsIntent = false;
     return identity;
   } catch (error) {
     if (identity && shadowFileIdentity(path, fd) === identity) {
-      try {
-        unlinkSync(path);
-        unlinked = true;
-      } catch {}
+      // Close our Windows handle before unlinking, then guard against replacement.
+      let closed = false;
+      try { closeSync(fd); closed = true; } catch {} finally { fd = undefined; }
+      if (closed && shadowFileIdentity(path) === identity) {
+        try {
+          unlinkSync(path);
+          needsIntent = false;
+        } catch {}
+      }
     }
     throw error;
   } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch {} }
     // A failed identity check can leave an empty claim. Its intent is the
     // only evidence that lets a successor recover it after the writer exits.
-    if (intent && (fd === undefined || published || unlinked || pathDefinitelyAbsent(path, { strict: true }))) {
+    if (intent && (!needsIntent || pathDefinitelyAbsent(path, { strict: true }))) {
       clearLinklessMarker(intent.path, intent.identity);
     }
     unregisterActiveLinklessWrite(intentId);
@@ -2262,7 +2272,7 @@ function settleWorkerRecoveryIntents(root, owner) {
     const intent = parseRecoveryIntent(name);
     if (intent?.pid !== process.pid || intent.token !== owner) continue;
     const claimPath = join(root, intent.claim);
-    readClaim(join(root, name), ({ path, identity, text }, fd) => {
+    const result = readClaim(join(root, name), ({ path, identity, text }, fd) => {
       if (text !== "" && text !== TERMINATED_INTENT) return;
       const claim = readClaim(claimPath);
       if (shadowFileIdentity(path, fd) !== identity) return;
@@ -2275,10 +2285,15 @@ function settleWorkerRecoveryIntents(root, owner) {
         }
         return;
       }
-      unlinkSync(path);
-      releaseLockedFile(path);
-      settled = true;
+      return { unlink: true, path, identity };
     });
+    // readClaim has closed its update handle. Only remove the inspected inode.
+    if (!result?.unlink || shadowFileIdentity(result.path) !== result.identity) continue;
+    try { unlinkSync(result.path); } catch (error) {
+      if (error?.code !== "ENOENT") continue;
+    }
+    releaseLockedFile(result.path);
+    settled = true;
   }
   return settled;
 }

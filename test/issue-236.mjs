@@ -20,7 +20,7 @@ const fence = JSON.stringify({ v: 1, pid: dead, id: "c".repeat(48) }) + "\n";
 const cap = 2048;
 
 function fixture(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "spine-236-")));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "spine-236-")));
   const previous = process.env.SPINE_SHADOW_MAX_BYTES;
   process.env.SPINE_SHADOW_MAX_BYTES = String(cap);
   t.after(() => {
@@ -319,9 +319,17 @@ function fenceToken(pid) {
   return pid + ":" + "a".repeat(48) + "\n";
 }
 
-test("#236 70 consecutive real holder exits never exhaust recovery", t => {
+test("#236 70 linked claims with consecutive real holder exits never exhaust recovery", t => {
   const { root } = fixture(t);
-  for (let i = 0; i < 70; i++) runHolder(root);
+  // On Windows, seed 69 real-inode claims and use one real holder exit at hop 70
+  // to avoid PID reuse. On POSIX, keep all 70 real holder exits.
+  const seeded = process.platform === "win32" ? 69 : 0;
+  let path = firstClaim(root);
+  for (let i = 0; i < seeded; i++) {
+    writeFileSync(path, fenceToken(dead), { flag: "wx" });
+    path = nextClaim(root, path);
+  }
+  for (let i = seeded; i < 70; i++) runHolder(root);
   assert.equal(withShadowRoot(root, () => "recovered"), "recovered");
   assert.equal(fs.readdirSync(root).filter(n => n.startsWith(".spine-rotation.claim-")).length, 70);
 });
