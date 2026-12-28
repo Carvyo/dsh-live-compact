@@ -964,6 +964,13 @@ window.__ModuleLoader__.load({
       maxOverflowRetries: [["上下文溢出重试", "0.2 / 0.3 与摘要校验重试分别生效。0.4 使用此原生字段，默认 1。"], ["Maximum overflow retries", "Independent of summary validation retries on 0.2 / 0.3. Native on 0.4, with a default of 1."]],
       forceCurrentModel: [["大压缩使用当前模型", "开启后替代专用摘要模型，历史内容会发给当前模型的服务商。"], ["Use the current model for compaction", "Overrides the dedicated summary model and sends history to the selected provider."]],
     };
+    // The two older labels remain searchable. Display and save one field.
+    const PREFIX_ALIASES = [...COPY.firstStepPrefix.map(([label]) => label),
+      "compactPrefix", "大压缩前缀复用", "Reuse prefix after compaction"];
+    COPY.firstStepPrefix = [
+      ["前缀缓存优化", "新会话和独立子代理首轮先保存共享指令。旧会话在下次原生大压缩后自动尝试前置稳定内容，不改写历史。命中取决于服务商。"],
+      ["Prefix cache optimization", "Save shared instructions first in new sessions and independent subagents. Existing sessions can reuse verified context after the next native compaction without rewriting history. Hits depend on the provider."],
+    ];
     function dictionary(language, copy) {
       const index = language === "zh" ? 0 : 1;
       return Object.assign(copy, Object.fromEntries(Object.entries(COPY).flatMap(([name, values]) => [
@@ -1444,7 +1451,8 @@ window.__ModuleLoader__.load({
       }
 
       const search = query.trim().toLowerCase();
-      const matches = (name, term) => [name, ...COPY[name].map(([label]) => label)].some(s => s.toLowerCase().includes(term));
+      const matches = (name, term) => [name, ...COPY[name].map(([label]) => label),
+        ...(name === "firstStepPrefix" ? PREFIX_ALIASES : [])].some(s => s.toLowerCase().includes(term));
       const visibleKey = name => !search || matches(name, search);
       const searchFor = value => {
         setQuery(value);
@@ -1558,6 +1566,11 @@ window.__ModuleLoader__.load({
           const inherited = Object.fromEntries(Object.entries(SELECT_DEFAULTS).map(([name, fallback]) => [name, snapshot.base?.[name] ?? fallback]));
           inherited[ROUTES] = snapshot.base?.[ROUTES] ?? [];
           const effective = (name) => fields[name].overridden && !fields[name].invalid ? parseSelection(name, fields[name].text)?.value ?? inherited[name] : inherited[name];
+          // An older trial may have saved just compactPrefix. Reflect the
+          // server's fallback without writing an override during page load.
+          const legacyPrefix = snapshot.user?.compactPrefix ?? snapshot.base?.compactPrefix;
+          if (snapshot.base?.firstStepPrefix == null && typeof legacyPrefix === "boolean")
+            inherited.firstStepPrefix = legacyPrefix;
           const local = effective("localCut"), ingress = effective("ingressOffload"), fold = effective("stageFold");
           const mode = local && ingress && fold ? "modeHybrid" : !local && ingress && fold ? "modePenro" : !local && ingress && !fold ? "modeIngress" : "modeCustom";
           const savedSelections = Object.fromEntries(Object.keys(inherited).map(name => [name, snapshot.user?.[name]]));

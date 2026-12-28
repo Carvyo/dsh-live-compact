@@ -1,6 +1,7 @@
 // Adapted from Penro Loop v1.2.0, Xiangjin Xie (向近), muzhi-xie/penro-loop.
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Session controls never rewrite history.
 import { readRecord, saveRecord } from "./penro-session-file.js";
+import { prefixStatus } from "./penro-prefix-state.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
 import { firstStepStatus, restoreStats } from "./penro-history.js";
@@ -68,9 +69,17 @@ export function dockStatistics(state, session, sessionTotals, firstStepPrefix) {
   const prefix = child && (session.header.isSeeded || session.inheritedEventCount)
     ? { state: "inherited" } : sessionTotals ? firstStepStatus(state) : { state: "unavailable" };
   const visible = firstStepPrefix || prefix.state === "observed";
-  const { children } = state.statsPrefix ?? {};
+  const { children, first } = state.statsPrefix ?? {};
+  // Even an unmodified first turn can have a real provider receipt. Keep it
+  // separate from firstStepPrefix so it never changes the child roll-up.
+  const firstUsage = prefix.state === "absent" && first?.result?.measuredPromptTokens > 0
+    ? { cacheReadTokens: first.result.cacheReadTokens, measuredPromptTokens: first.result.measuredPromptTokens }
+    : undefined;
   return {
     firstStepPrefixEnabled: firstStepPrefix,
+    ...(firstStepPrefix && { prefixOptimization: {
+      ...prefixStatus(session, state, paused(state)), ...(firstUsage && { firstUsage }),
+    } }),
     ...(visible && { firstStepPrefix: prefix }),
     ...(visible && children?.size && !child && { childCount: children.size }),
   };

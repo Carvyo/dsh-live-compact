@@ -14,7 +14,8 @@
  */
 import { appendOnlyReason } from "./penro-route.js";
 import { pendingIngressMetrics } from "./penro-ingress.js";
-import { attachedTo, currentAgent, installHybrid, installControls, owns, ownsAutomatic as ownsProvider } from "./penro-host.js";
+import { attachedTo, currentAgent, installHybrid, installControls, owns, ownsAutomatic as ownsProvider, prefixSummary } from "./penro-host.js";
+import { observePrefix } from "./penro-prefix-state.js";
 import { evidenceBindings } from "./penro-evidence.js";
 import { retainedTables } from "./penro-tables.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
@@ -2629,10 +2630,10 @@ function guardOfficialCommit(engine, agent, session) {
 
 // Check the final 0.3 envelope, including the host's appended instruction.
 // Neither a failed capacity check nor a failed stream may re-route old history.
-function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity) {
+function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity, project) {
   if (!checkCapacity) return summaryStreams(ctx, dispatch => (options, ...args) => {
     assertOwner();
-    return dispatch(options, ...args);
+    return dispatch(project(options), ...args);
   });
   const llm = ctx.llm;
   return summaryStreams(ctx, dispatch => async function* (options, ...args) {
@@ -2664,7 +2665,7 @@ function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity) {
       throw new Error("spine: summary exceeds the selected model's context window; select a larger window or a dedicated summary model");
     }
     assertOwner();
-    yield* dispatch(options, ...args);
+    yield* dispatch(project(options), ...args);
   });
 }
 
@@ -3052,6 +3053,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
           this.noteEvent(session, event);
           observeNativeStep(state, session, event);
+          observePrefix(session, event, this[cordisOriginal] ?? this);
           observeUsage(state, session, event);
           observePrompt(state, event, session);
           const penro = state?.penro;
@@ -7633,7 +7635,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       // Guard both stream entry points even when Basic owns the capacity check.
       // The instruction hook runs first, then pricing and the final owner check.
       const checkCapacity = this.adjustedPressure || (selected && this.answeredRoute != null);
-      const ctx = guardedSummaryContext(this.ctx, selected, assertOwner, checkCapacity);
+      const ctx = guardedSummaryContext(this.ctx, selected, assertOwner, checkCapacity,
+        options => prefixSummary(this, agent, session, input.messages, options));
       const overrides = { ctx: { value: summaryProfileContext(ctx, profile) } };
       if (selected) {
         const config = { ...this.config, modelPolicies: [], maxTokens: selected.maxTokens,

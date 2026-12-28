@@ -1,6 +1,11 @@
+import Engine from "../index.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compactPrefixMessages } from "../compact-prefix.js";
+import { leavePrefix, mayProject, observePrefix, prefixStatus, stagePrefix } from "../penro-prefix-state.js";
+import { opaquePrefixMessage, prefixRoute } from "../penro-route.js";
+import { installHybrid, prefixSummary } from "../penro-host.js";
+import { engineConfig, hybridSettings } from "../settings.js";
 
 const kinds = messages => messages.map(m => m.source.kind);
 const text = value => [{ type: "text", text: value }];
@@ -40,6 +45,19 @@ function fixture() {
   };
   return { session, events, messages, head, checkpoint, call, result, task, rules, runtime, catalog, time };
 }
+
+test("one prefix setting covers both boundaries and never leaks into Basic", () => {
+  const enabled = (config, env = {}) => hybridSettings(config, env).firstStepPrefix;
+  assert.equal(enabled({}), false);
+  assert.equal(enabled({}, { SPINE_FIRST_STEP_PREFIX: "1" }), true);
+  assert.equal(enabled({}, { SPINE_COMPACT_PREFIX: "1" }), true);
+  assert.equal(enabled({ compactPrefix: true }), true);
+  assert.equal(enabled({ firstStepPrefix: { get: () => false }, compactPrefix: true }), false);
+  assert.equal(enabled({ firstStepPrefix: true, compactPrefix: false }), true);
+  assert.equal(enabled({ firstStepPrefix: false }, { SPINE_COMPACT_PREFIX: "1" }), false);
+  assert.equal("compactPrefix" in hybridSettings({}, {}), false);
+  assert.deepEqual(engineConfig({ compactPrefix: true, firstStepPrefix: true }, {}), engineConfig({}, {}));
+});
 
 test("project only fresh, complete blocks and keep the exact checkpoint, tools, task and snapshots", () => {
   const x = fixture();
@@ -360,6 +378,575 @@ test("leave first steps, retained injections, mismatched events and unknown shap
     const x = fixture();
     edit(x);
     assert.equal(compactPrefixMessages(x.session, x.messages), x.messages, String(edit));
+  }
+});
+
+test("the owning marked stream preserves registration and appends any Penro notice last", () => {
+  const x = fixture();
+  const registration = {};
+  const dispatch = (options, actual) => { assert.equal(actual, registration); return options; };
+  const llm = { stream: dispatch, streamWithRegistration: dispatch };
+  const tools = { register() {}, ctx: { on() { return () => {}; } } };
+  const agent = { session: x.session, ctx: {} };
+  const state = { agent, penro: { l3SinceAttach: { requests: 0, notices: 0 }, configure() {}, invalidateGrant() {}, notice: () => "fold" } };
+  const engine = {
+    liveConfig: { stageFold: false, firstStepPrefix: false },
+    hostService: key => ({ tools, llm })[key], ctx: {}, standDown: () => false, appendOnlyGuard: () => false,
+    historyEditScope: Engine.prototype.historyEditScope && (() => ({ first: 0, allowNotice: true })),
+    stateFor: () => state, sessionState: new Map([[x.session.id, state]]),
+  };
+  const marked = new WeakSet();
+  const mark = input => { marked.add(input); return input; };
+  let wrap = mark;
+  const remove = installHybrid(engine, {
+    isAgentLoopRequest: input => marked.has(input), markAgentLoopRequest: input => wrap(input),
+    liveAgent: entry => entry?.agent, createUserMessage: data => data,
+  });
+  const send = options => llm.streamWithRegistration(options, registration);
+  const input = Object.freeze(mark({ ...route, sessionId: x.session.id, messages: Object.freeze(x.messages), tools: [] }));
+  try {
+    agent.ctx.compaction = engine;
+    assert.equal(send(input), input);
+    engine.liveConfig.firstStepPrefix = true;
+    const unmarked = { ...input };
+    assert.equal(send(unmarked), unmarked);
+    agent.ctx.compaction = {};
+    assert.equal(send(input), input);
+    agent.ctx.compaction = engine;
+    for (wrap of [() => undefined, () => { throw Error("unsupported marker"); }, () => input]) {
+      assert.equal(send(input), input);
+      assert.equal(prefixStatus(x.session, state).state, "guarded");
+    }
+    wrap = mark;
+    const projected = send(input);
+    assert.equal(projected.messages[1], x.rules);
+    assert.equal(projected.tools, input.tools);
+    assert.ok(marked.has(projected));
+    engine.liveConfig.stageFold = true;
+    const notified = send(input);
+    assert.deepEqual(kinds(notified.messages), [...kinds(projected.messages), "live-compact-notice"]);
+    assert.ok(marked.has(notified));
+    assert.equal(input.messages[1], x.checkpoint);
+  } finally {
+    remove();
+  }
+  assert.equal(llm.streamWithRegistration, dispatch);
+});
+
+test("inbox splices, preparation metadata and an empty restore marker preserve the completed boundary", () => {
+  for (const empty of [false, true]) {
+    for (const extra of ["agent/inbox/spliced", "request/context", "request/header", "image/offload", "session/end-seed"]) {
+      const x = interrupted(empty);
+      const at = extra === "session/end-seed" ? 36 : 34;
+      for (let i = 38; i >= at; i--) x.events[i + 1] = x.events[i];
+      x.session.seq++;
+      x.session.surface.nodes[x.session.surface.nodes.length - 1]++;
+      x.events[at] = { type: extra, data: {} };
+      const out = compactPrefixMessages(x.session, x.messages);
+      assert.deepEqual(out.slice(0, 4), [x.head, x.rules, x.catalog, x.checkpoint], extra);
+      assert.equal(out.at(-1), x.messages.at(-1));
+      x.events[at].surfaceOp = "append";
+      assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+      delete x.events[at].surfaceOp;
+      if (extra === "session/end-seed") {
+        x.events[at].data = { inheritedEventCount: 1 };
+        assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+      }
+      x.events[at].type = "unknown/marker";
+      assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+    }
+  }
+});
+
+test("a steer can resume at the next step of the same turn, never skip steps or skip an attempt", () => {
+  const x = interrupted();
+  x.events[35] = { type: "agent/inbox/spliced" };
+  x.events[36] = { type: "request/context" };
+  x.events[37].data = { turn: 4, step: 2 };
+  const out = compactPrefixMessages(x.session, x.messages);
+  assert.equal(out[1], x.rules);
+  assert.equal(out.at(-1), x.messages.at(-1));
+  x.events[37].data.step = 3;
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+  x.events[37].data.step = 2;
+  x.events[33].type = "request/header";
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+});
+
+test("retry snapshots remain at the tail and cannot authorize a new task or a changed rule", () => {
+  const x = interrupted();
+  const latest = x.messages.at(-1);
+  latest.source = structuredClone(x.runtime.source);
+  x.events[34] = { type: "request/context" };
+  x.events[35] = { type: "agent/inbox/spliced" };
+  x.events[36] = { type: "request/header" };
+  x.events[37] = { type: "assistant/attempt", data: { turn: 4, step: 1 } };
+  const out = compactPrefixMessages(x.session, x.messages);
+  assert.equal(out[1], x.rules);
+  assert.equal(out.at(-1), latest);
+  x.events[37].data.step++;
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+  x.events[37].data.step--;
+  for (const kind of ["user", "agent-instructions", "skill-catalog"]) {
+    latest.source = { kind };
+    assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+  }
+});
+
+test("only a host-confirmed image omission may differ from the persisted task", () => {
+  const x = fixture();
+  x.task.content.push({ type: "image", attachmentId: "fixture-image", mediaType: "image/png" });
+  const data = structuredClone(x.task);
+  x.events[27].data = data;
+  x.task.content[1].offloaded = true;
+  x.session.deriveEventMessage = e => e === x.events[27] ? x.task : e.data;
+  const out = compactPrefixMessages(x.session, x.messages);
+  assert.equal(out[1], x.rules);
+  assert.equal(out[6], x.task);
+  assert.equal(data.content[1].offloaded, undefined);
+  x.session.deriveEventMessage = () => data;
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+  x.session.deriveEventMessage = () => x.task;
+  x.task.content[1].attachmentId = "unrelated";
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+  x.task.content[1].attachmentId = "fixture-image";
+  x.task.content[0].text = "rewritten task";
+  assert.equal(compactPrefixMessages(x.session, x.messages), x.messages);
+});
+
+const route = { provider: "deepseek-account", model: "deepseek-flash" };
+
+function appendReply(x, changes = {}, source = route) {
+  const seq = x.session.seq++;
+  const reply = { ...message("model", source, "assistant"), id: "reply-" + seq };
+  const event = x.events[seq] = { seq, type: "assistant/message", surfaceOp: "append",
+    data: { turn: 3, step: 1, message: reply, ...changes } };
+  x.messages.push(event.data.message);
+  x.session.surface.nodes.push(seq);
+  return event;
+}
+
+function bound(t, init = {}) {
+  const x = fixture();
+  const llm = { stream: o => o };
+  const tools = { register() {}, ctx: { on() { return () => {}; } } };
+  const agent = { session: x.session, ctx: {}, options: {} };
+  const state = { agent, penro: { l3SinceAttach: { requests: 0 }, configure() {}, invalidateGrant() {} } };
+  const engine = {
+    liveConfig: { stageFold: false, firstStepPrefix: true }, ctx: {}, standDown: () => false,
+    hostService: key => ({ tools, llm })[key], appendOnlyGuard: () => false,
+    historyEditScope: Engine.prototype.historyEditScope && (() => ({ first: 0, allowNotice: true })),
+    stateFor: () => state, sessionState: new Map([[x.session.id, state]]),
+  };
+  agent.ctx.compaction = engine;
+  const marked = new WeakSet();
+  const mark = o => { marked.add(o); return o; };
+  const remove = installHybrid(engine, { isAgentLoopRequest: o => marked.has(o), markAgentLoopRequest: mark,
+    liveAgent: entry => entry?.agent, createUserMessage: data => data });
+  t.after(remove);
+  const input = mark({ ...route, sessionId: x.session.id, messages: x.messages, ...init });
+  const selected = x.messages.slice(0, 7);
+  const final = message("summarize");
+  const options = { ...input, purpose: "compaction", messages: [...selected, final] };
+  const next = (opts = options) => prefixSummary(engine, agent, x.session, selected, opts);
+  const confirm = () => observePrefix(x.session, appendReply(x), engine);
+  return { ...x, llm, agent, state, engine, mark, remove, input, selected, final, options, next, confirm };
+}
+
+test("only a confirmed matching primary dispatch can authorize a bounded summary", t => {
+  const x = bound(t);
+  const { llm, engine, agent, state, input, next, options, selected, final, remove } = x;
+  assert.equal(next(), options);
+  assert.equal(llm.stream(input).messages[1], x.rules);
+  assert.equal(next(), options);
+  assert.equal(prefixStatus(x.session, state).state, "pending");
+  x.confirm();
+  const expected = [x.head, x.rules, x.checkpoint, x.call, x.result, x.task, x.runtime, final];
+  assert.deepEqual(next().messages, expected);
+  assert.equal(prefixSummary(engine, { ...agent }, x.session, selected, options), options);
+  for (const update of [
+    { messages: [...selected].reverse().concat(final) }, { provider: "another" }, { model: "another" },
+    { api: "anthropic-messages" }, { api: "openai-completions" }, { conversation: "other" },
+    { provider: "openai-responses", model: "gpt-6.3-astra" }, { store: true }, { signal: { aborted: true } },
+  ]) {
+    const changed = { ...options, ...update };
+    assert.equal(next(changed), changed);
+    assert.deepEqual(next().messages, expected);
+  }
+  for (const flags of [{ frozen: true }, { enabled: false }, { guardedRequest: {} }]) {
+    Object.assign(state, flags);
+    assert.equal(next(), options);
+    delete state[Object.keys(flags)[0]];
+  }
+  for (const grant of [null, { first: 1 }, { first: 5, allowNotice: true }]) {
+    engine.historyEditScope = () => grant;
+    assert.equal(next(), options);
+  }
+  engine.historyEditScope = () => ({ first: 0 });
+  engine.liveConfig.appendOnlyReasoningGuard = "on";
+  assert.equal(next(), options);
+  delete engine.liveConfig.appendOnlyReasoningGuard;
+  engine.liveConfig.firstStepPrefix = false;
+  assert.equal(next(), options);
+  engine.liveConfig.firstStepPrefix = true;
+  agent.ctx.compaction = {};
+  assert.equal(next(), options);
+  agent.ctx.compaction = engine;
+  const original = llm.stream;
+  llm.stream = o => o;
+  assert.equal(next(), options);
+  llm.stream = original;
+  assert.deepEqual(next().messages, expected);
+  remove();
+  assert.equal(next(), options);
+});
+
+test("the dispatch keeps route guards, native compaction, ownership and opaque metadata intact", t => {
+  const x = bound(t);
+  const { engine, llm, input, mark, state, next, options } = x;
+  const raw = update => {
+    const request = mark({ ...input, ...update });
+    assert.equal(llm.stream(request), request, JSON.stringify(update));
+    assert.equal(next(), options);
+  };
+  for (const flags of [{ frozen: true }, { enabled: false }, { guardedRequest: {} }]) {
+    Object.assign(state, flags);
+    raw({});
+    delete state[Object.keys(flags)[0]];
+    assert.equal(llm.stream(input).messages[1], x.rules);
+  }
+  for (const extra of [{ previous_response_id: "r" }, { previousResponseId: "r" }, { store: true },
+    { conversation_id: "c" }, { conversationId: "c" }, { conversation: {} }, { signal: { aborted: true } },
+    { provider: "" }, { model: "" }, { provider: "anthropic" }, { model: "claude-4" },
+    { api: "anthropic-messages" }, { adapter: { id: "openai-codex-responses" } },
+    { apiType: "azure-openai-responses" }, { provider: "openai-responses" }]) raw(extra);
+  const normal = engine.historyEditScope;
+  for (const grant of [null, { first: 1 }, { first: 5, allowNotice: true }]) {
+    engine.historyEditScope = () => grant;
+    raw({});
+  }
+  engine.historyEditScope = normal;
+  engine.liveConfig.responsesCompactionRoutes = { get: () => [{ ...route, compactThreshold: 4096 }] };
+  raw({});
+  assert.equal(llm.stream(mark({ ...input, provider: "other", api: "openai-completions" })).messages[1], x.rules);
+  delete engine.liveConfig.responsesCompactionRoutes;
+  x.call.source.replayState = { blocks: [{ type: "tool-call", thoughtSignature: "opaque" }] };
+  raw({});
+  delete x.call.source.replayState;
+  assert.equal(llm.stream(input).messages[1], x.rules);
+});
+
+test("warm history without a matching order cannot be taken over before a new checkpoint", t => {
+  const x = bound(t);
+  const { session, checkpoint, rules, state, input, engine, llm } = x;
+  assert.ok(mayProject(session, checkpoint));
+  assert.equal(llm.stream(input).messages[1], rules);
+  assert.equal(prefixStatus(session, state).state, "pending");
+  x.confirm();
+  assert.deepEqual(prefixStatus(session, state), { state: "adopted", instructions: true, skills: true });
+  assert.ok(mayProject(session, checkpoint));
+  assert.equal(stagePrefix(session, checkpoint, [rules], { ...route, api: "" }, {}), false);
+  assert.equal(prefixStatus(session, state).state, "waiting");
+  session.eventAt = () => { throw Error("warm history must not be walked again"); };
+  assert.equal(mayProject(session, checkpoint), false);
+  assert.equal(prefixStatus(session, state, true).state, "paused");
+  session.surface.nodes[1] = session.seq++;
+  const next = message("compact-checkpoint", { compactionId: "next" });
+  assert.equal(prefixStatus(session, { statsPrefix: { afterCompact: { state: "pending" } } }).state, "pending");
+  assert.ok(mayProject(session, next));
+  leavePrefix(session, next, "unchanged");
+  assert.equal(prefixStatus(session, {}).state, "unchanged");
+});
+
+test("failed attempts, cancellation, mismatched steps and stale agents cannot publish adoption", t => {
+  for (const edit of ["attempt", "cancel", "interrupted", "empty", "route", "step", "agent", "owner", "detach", "event", "cut"]) {
+    const signal = { aborted: false };
+    const x = bound(t, { signal });
+    assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+    if (edit === "attempt") {
+      const seq = x.session.seq++;
+      x.events[seq] = { type: "assistant/attempt", seq, data: { turn: 3, step: 1 } };
+      observePrefix(x.session, x.events[seq], x.engine);
+    }
+    if (edit === "cancel") signal.aborted = true;
+    if (edit === "agent") x.agent.session = {};
+    if (edit === "detach") x.remove();
+    const event = appendReply(x, edit === "interrupted" ? { interrupted: true } : edit === "step" ? { step: 2 } : {},
+      edit === "route" ? { ...route, model: "another" } : route);
+    if (edit === "empty") event.data.message.content = [];
+    if (edit === "event") x.events[event.seq] = { ...event, data: { ...event.data, step: 2 } };
+    if (edit === "cut") x.session.surface.nodes[1]++;
+    observePrefix(x.session, event, edit === "owner" ? {} : x.engine);
+    assert.notEqual(prefixStatus(x.session, x.state).state, "adopted", edit);
+    assert.equal(x.next(), x.options, edit);
+  }
+});
+
+test("a retry cannot use a negative reply lookup after new events arrive", () => {
+  const { session, events, checkpoint } = fixture();
+  assert.ok(mayProject(session, checkpoint));
+  const seq = session.seq++;
+  events[seq] = { seq, type: "assistant/message", data: { message: { content: text("reply") } } };
+  assert.equal(mayProject(session, checkpoint), false);
+  for (const size of [0, 20, 5000, NaN]) {
+    const copy = { ...session, seq: size };
+    assert.equal(mayProject(copy, checkpoint), false);
+  }
+});
+
+test("a request cannot commit under a replaced agent or a different active compaction provider", t => {
+  for (const change of ["agent", "service", "disposed"]) {
+    const x = bound(t);
+    assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+    if (change === "agent") x.state.agent = { ...x.agent };
+    if (change === "service") x.agent.ctx.compaction = {};
+    if (change === "disposed") x.engine.disposed = true;
+    x.confirm();
+    assert.notEqual(prefixStatus(x.session, x.state).state, "adopted", change);
+    assert.equal(x.next(), x.options);
+  }
+});
+
+test("route declarations and replay evidence take precedence over an ordinary provider alias", t => {
+  const x = bound(t);
+  const { input, call, llm, engine, session } = x;
+  const preserved = () => assert.equal(llm.stream(input), input);
+  engine.providerLayers = () => [{ override: { providers: { [route.provider]: {
+    api: "openai-completions", models: { [route.model]: { adapter: { id: "anthropic-messages" } } },
+  } } } }];
+  preserved();
+  engine.providerLayers = () => [{ inherited: { config: { providers: [{ id: route.provider, api: "openai-responses" }] } } }];
+  preserved();
+  delete engine.providerLayers;
+  session.requestHeader = () => ({ config: { ...route, apiType: "azure-openai-responses" } });
+  preserved();
+  delete session.requestHeader;
+  const response = { kind: "pi-ai", version: 2, ...route, api: "openai-completions", stopReason: "toolUse" };
+  const blocks = [{ type: "tool-call" }];
+  Object.assign(call.source, route);
+  for (const replay of [
+    { response: { ...response, api: "anthropic-messages" }, blocks },
+    { response: { ...response, prefixDigest: "bound" }, blocks },
+    { response: { ...response, provider: "foreign" }, blocks },
+    { response, blocks: [] }, { response, blocks: [{ type: "text" }] }, { blocks },
+  ]) {
+    call.source.replayState = replay;
+    preserved();
+  }
+  call.source.replayState = { response, blocks };
+  assert.equal(llm.stream(input).messages[1], x.rules);
+});
+
+test("a protected reply outside the selected summary is never an order receipt", t => {
+  for (const api of ["anthropic-messages", "openai-responses", "openai-completions"]) {
+    const x = bound(t);
+    assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+    const event = appendReply(x);
+    event.data.message.source.replayState = {
+      response: { ...route, api, version: 2, kind: "pi-ai", stopReason: "stop" },
+      blocks: [{ type: "text", ...(api === "openai-completions" && { textSignature: "signed" }) }],
+    };
+    observePrefix(x.session, event, x.engine);
+    assert.equal(prefixStatus(x.session, x.state).state, "guarded");
+    assert.equal(x.next(), x.options);
+    assert.equal(x.llm.stream(x.input), x.input);
+  }
+});
+
+test("a later untracked reply invalidates a live panel and a summary without consuming another grant", t => {
+  const x = bound(t);
+  x.llm.stream(x.input);
+  x.confirm();
+  assert.equal(prefixStatus(x.session, x.state).state, "adopted");
+  appendReply(x);
+  let grants = 0;
+  x.engine.historyEditScope = () => { grants++; return { first: 0 }; };
+  assert.equal(prefixStatus(x.session, x.state).state, "waiting");
+  assert.equal(x.next(), x.options);
+  assert.equal(grants, 0);
+  x.session.eventAt = () => { throw Error("no history"); };
+  assert.equal(prefixStatus(x.session, x.state).state, "waiting");
+});
+
+function nativeReply(provider = route.provider) {
+  const content = [{ type: "reasoning", text: "outline" }, ...text("plain"),
+    { type: "tool-call", id: "tool-1", name: "read", arguments: "{}" }];
+  const replayState = {
+    response: { kind: "deepseek-messages", version: 1, model: route.model },
+    blocks: content.map(({ type }) => ({ type })),
+  };
+  return { ...message("model", { ...route, provider, replayState }, "assistant"), content };
+}
+
+test("unsigned native DeepSeek v1 blocks are portable only with an exact schema and matching route", () => {
+  for (const provider of ["deepseek-account", "deepseek-official", "deepseek"]) {
+    const reply = nativeReply(provider);
+    const before = structuredClone(reply);
+    assert.equal(opaquePrefixMessage(reply, [], 0, { ...route, provider }), false);
+    assert.equal(opaquePrefixMessage(reply, [], 0, { ...route, model: "other" }), true);
+    assert.deepEqual(reply, before);
+  }
+  for (const edit of [
+    m => m.source.provider = "unverified-relay",
+    m => m.source.model = "other",
+    m => m.content[0].signature = "opaque",
+    m => m.content[1].textSignature = "opaque",
+    m => m.content[2].extra = true,
+    m => m.source.previous_response_id = "continuation",
+    m => m.source.replayState.response.version++,
+    m => m.source.replayState.response.hidden = {},
+    m => m.source.replayState.response.prefixDigest = "bound",
+    m => m.source.replayState.blocks[0].signature = "",
+    m => m.source.replayState.blocks[0].signature = "signed",
+    m => m.source.replayState.blocks[1].encryptedContent = "opaque",
+    m => m.source.replayState.blocks[2].type = "text",
+    m => m.source.replayState.blocks.pop(),
+    m => delete m.source.replayState.blocks[1],
+    m => m.source.replayState.unknown = "future",
+    m => m.source.replayState.response.kind = "other",
+    m => m.content[0].type = m.source.replayState.blocks[0].type = "future",
+  ]) {
+    const reply = nativeReply();
+    edit(reply);
+    assert.equal(opaquePrefixMessage(reply), true, String(edit));
+  }
+});
+
+test("an ordinary reply cannot speak for a different model on the same custom provider", () => {
+  const pair = { provider: "custom", model: "a" };
+  const events = [
+    { seq: 0, type: "assistant/message", data: { message: message("model", pair, "assistant") } },
+    { seq: 1, data: { source: { compactionId: "checkpoint" } } },
+  ];
+  const agent = { session: { surface: { nodes: [0, 1] }, eventAt: i => events[i] } };
+  const other = { provider: "custom", model: "b" };
+  assert.deepEqual(prefixRoute({}, agent, pair), { ...pair, api: "" });
+  assert.equal(prefixRoute({}, agent, other), undefined);
+  assert.equal(prefixRoute({}, agent, { ...pair, provider: "another" }), undefined);
+  const declared = { ...other, api: "openai-completions" };
+  assert.deepEqual(prefixRoute({}, agent, declared), declared);
+  assert.equal(prefixRoute({}, agent, { ...other, api: "openai-responses" }), undefined);
+  assert.equal(prefixRoute({}, agent, other), undefined);
+  assert.deepEqual(prefixRoute({}, agent, pair), { ...pair, api: "" });
+});
+
+test("native replay guards apply both before the cut and to the newly returned receipt", t => {
+  for (const edge of ["before", "after"]) for (const signed of [false, true]) {
+    const x = bound(t);
+    const reply = nativeReply();
+    if (signed) reply.source.replayState.blocks[0].signature = "opaque";
+    if (edge === "before") {
+      x.events[19].seq = 19;
+      x.events[18] = { seq: 18, type: "assistant/message", data: { message: reply } };
+    }
+    const preserved = edge === "before" && signed;
+    assert.equal(x.llm.stream(x.input) === x.input, preserved);
+    if (!preserved) {
+      const event = appendReply(x, edge === "after" ? { message: reply } : {});
+      observePrefix(x.session, event, x.engine);
+    }
+    const status = prefixStatus(x.session, x.state);
+    assert.equal(status.state, signed ? "guarded" : "adopted");
+    assert.equal(status.lastReordered, signed && edge === "after" ? true : undefined);
+    if (status.lastReordered) assert.ok(status.instructions && status.skills);
+    assert.equal(x.next() === x.options, signed);
+  }
+});
+
+const subscription = { provider: "chatgpt-fixture", model: "gpt-6.3-astra" };
+function batch() {
+  const marker = after => ({ response: { accountGeneration: "account-a", ...(after && { afterToolV1: after }) } });
+  const call = message("model", { ...subscription, replayState: marker() }, "assistant");
+  call.content = ["a", "b"].map(id => ({ type: "tool-call", id, name: "skill", arguments: "{}" }));
+  const outputs = call.content.map(({ id }) => ({ ...message("tool", { callId: id }, "tool"), toolCallId: id }));
+  const reply = message("model", { ...subscription, replayState: marker("b") }, "assistant");
+  return [call, ...outputs, reply];
+}
+
+test("a subscription continuation binds the last result to the matching local tool batch", () => {
+  const rows = batch(), before = structuredClone(rows);
+  assert.equal(opaquePrefixMessage(rows[0], rows, 0, subscription), false);
+  assert.equal(opaquePrefixMessage(rows[3], rows, 3, subscription), false);
+  assert.equal(opaquePrefixMessage(rows[3], rows, 3, route), true);
+  assert.equal(opaquePrefixMessage(rows[3]), true);
+  assert.deepEqual(rows, before);
+  for (const edit of [
+    a => a[0].source.replayState.response.accountGeneration = "account-b",
+    a => a[0].source.provider = "chatgpt-another",
+    a => a[0].content[1].id = "unrelated",
+    a => a[2].source.callId = "a",
+    a => a[2].toolCallId = "a",
+    a => a[2] = message("user"),
+    a => a[3].source.replayState.response.afterToolV1 = "a",
+    a => a[3].source.replayState.response.afterToolV1 = null,
+    a => delete a[3].source.replayState.response.afterToolV1,
+    a => a[3].source.replayState.response.accountGeneration = "",
+    a => a[3].source.replayState.response.signature = "bound",
+    a => a[3].source.replayState.response.conversation = "continuation",
+    a => a[3].source.replayState.blocks = [],
+    a => a[3].content[0].signature = "opaque",
+    a => a[3].source.api = "openai-responses",
+    a => a[3].source.provider = "unverified-relay",
+    a => a[3].source.model = "other",
+  ]) {
+    const history = batch();
+    edit(history);
+    assert.equal(opaquePrefixMessage(history[3], history, 3, subscription), true, String(edit));
+  }
+});
+
+test("the durable subscription log and current request must agree on the preceding tool", () => {
+  const history = batch(), events = history.map((m, seq) => ({ seq, type: m.role === "tool" ?
+    "tool/result" : "assistant/message", surfaceOp: "append", data: { message: m } }));
+  events.splice(3, 0, { seq: 3, type: "step/start" });
+  const session = { eventAt: i => events[i] };
+  assert.equal(opaquePrefixMessage(history[3], session, 4), false);
+  events[3].surfaceOp = { op: "replace" };
+  assert.equal(opaquePrefixMessage(history[3], session, 4), true);
+  delete events[3];
+  assert.equal(opaquePrefixMessage(history[3], session, 4), true);
+});
+
+test("untracked visible interruptions block live adoption and a first summary after restore", t => {
+  for (const old of [true, false]) for (const empty of [true, false]) {
+    const x = bound(t);
+    if (old) {
+      x.llm.stream(x.input);
+      x.confirm();
+    }
+    const event = appendReply(x, { interrupted: true });
+    if (empty) event.data.message.content = [];
+    assert.equal(x.next() === x.options, !old || !empty);
+    assert.equal(mayProject(x.session, x.checkpoint), empty);
+    if (!empty) {
+      assert.equal(x.llm.stream(x.input), x.input);
+      assert.equal(prefixStatus(x.session, x.state).state, "waiting");
+    }
+  }
+});
+
+test("only the same live order may retry a projected partial, with no summary grant", t => {
+  for (const change of ["none", "order", "untracked", "foreign", "stale"]) {
+    const x = bound(t, { signal: { aborted: false } });
+    assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+    x.input.signal.aborted = true;
+    const event = appendReply(x, { interrupted: true });
+    observePrefix(x.session, event, x.engine);
+    assert.equal(prefixStatus(x.session, x.state).state, "pending");
+    assert.equal(x.next(), x.options);
+    x.input.signal = { aborted: false };
+    if (change === "order") x.rules.id = "new-record";
+    if (change === "untracked") appendReply(x, { interrupted: true });
+    if (change === "foreign") x.input.model = "another-model";
+    if (change === "stale") event.data.message.id = "different";
+    if (change === "none") {
+      assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+      x.confirm();
+      assert.equal(prefixStatus(x.session, x.state).state, "adopted");
+    } else {
+      assert.equal(x.llm.stream(x.input), x.input);
+      assert.notEqual(prefixStatus(x.session, x.state).state, "adopted");
+    }
   }
 });
 
