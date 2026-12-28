@@ -241,10 +241,14 @@ function firstStepKind(message) {
   return initialTask(message.source) ? "task" : initialContextKind(message);
 }
 
-function orderFirstStep(engine, event, decision) {
+function orderFirstStep(engine, event, decision, agent, session) {
   try {
-    if (decision?.kind !== "enter" || event.signal?.aborted || !owns(engine, event.agent)) return decision;
-    const session = event.agent.session;
+    // Downstream listeners can await I/O. Recheck the original owner and live
+    // controls before touching the batch, without rebinding a stale session.
+    if (decision?.kind !== "enter" || event.signal?.aborted || event.agent !== agent ||
+        agent.session !== session || !currentAgent(engine, agent, lifecyclePairing) || !owns(engine, agent)) return decision;
+    const state = engine.sessionState.get(session.id);
+    if (!state || paused(state) || !hybridSettings(engine.liveConfig).firstStepPrefix) return decision;
     if (session.header?.isSeeded !== false || session.inheritedEventCount !== 0 ||
         session.surface?.nodes?.length !== 0 || session.requestHeader() !== undefined) return decision;
     const input = decision.messages;
@@ -3116,14 +3120,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
         if (!ownsAutomatic(this, agent) || this.stateFor(agent).enabled === false) return next?.();
+        const session = agent.session;
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
-        if (!ownsAutomatic(this, agent)) return next();
+        if (!ownsAutomatic(this, agent, session)) return next();
         const settings = hybridSettings(this.liveConfig);
         // Order the admitted batch once, even in pure Penro mode. Let downstream
         // errors propagate and never mutate the claimed inbox or committed history.
         const admit = settings.firstStepPrefix && event.turn === 1 && event.step === 1
-          ? async () => orderFirstStep(this, event, await next())
+          ? async () => orderFirstStep(this, event, await next(), agent, session)
           : next;
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();
