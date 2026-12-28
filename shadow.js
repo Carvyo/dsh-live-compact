@@ -2837,6 +2837,9 @@ export function appendDecisionResult(dir, record = {}, { logCap = DECISION_LOG_M
     return withShadowRoot(dir, () => {
       const { root, guard, recovery } = rotationScope;
       const write = () => {
+        // Existing journals can predate a private parent. A new POSIX file
+        // (including a rollover) requires a verified 0700 directory.
+        if (process.platform !== "win32") tightenShadow(root, "dir");
         verifyRotationScope();
         appendBoundedLog(join(root, DECISIONS_NAME), body, logCap, true);
         return true;

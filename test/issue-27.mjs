@@ -720,17 +720,27 @@ test("decision journal: never publish or unlink a replacement for the staged fil
 test("decision journal: interrupted rotation preserves all prior records and unwinds the temporary file", t => {
   const f = fixture(t);
   configure(t, f, false);
+  if (process.platform !== "win32") fs.chmodSync(f.dir, 0o755);
   const log = join(f.dir, DECISIONS_NAME);
   const first = JSON.stringify({ payload: "before".repeat(50) }) + "\n";
   writeFileSync(log, first);
+  let attempted = false;
   withFsMock(t, "renameSync", rename => (src, dst) => {
-    if (dst === log) throw Object.assign(Error("injected failure"), { code: "EIO" });
+    if (dst === log) {
+      attempted = true;
+      throw Object.assign(Error("injected failure"), { code: "EIO" });
+    }
     return rename(src, dst);
   }, () => assert.equal(appendDecision(f.dir, { no: 2 }, { logCap: 340 }), false));
+  assert.equal(attempted, true, "the EIO must reach publication, not fail during staging");
   assert.equal(readFileSync(log, "utf8"), first);
   assert.equal(readdirSync(f.dir).some(name => name.endsWith(".tmp")), false);
   assert.equal(appendDecision(f.dir, { no: 3 }, { logCap: 340 }), true);
   assert.equal(JSON.parse(readFileSync(log, "utf8")).no, 3);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(f.dir).mode & 0o777, 0o700);
+    assert.equal(statSync(log).mode & 0o777, 0o600);
+  }
 });
 
 test("a recovered fence stays shared across module instances and later PID reuse; other live identities remain closed", async (t) => {
