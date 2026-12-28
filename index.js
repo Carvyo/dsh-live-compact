@@ -896,6 +896,7 @@ function shadowWorkerFor(root) {
     entry.pending.delete(message.id);
     if (entry.timedOut && entry.pending.size === 0) {
       entry.timedOut = false;
+      if (entry.waiters.length) entry.worker.ref?.();
       if (entry.recoveryTimer) {
         clearTimeout(entry.recoveryTimer);
         entry.recoveryTimer = null;
@@ -1007,7 +1008,10 @@ function dispatchShadowTask(entry, payload, task) {
       entry.recoveryTimer = setTimeout(() => {
         if (entry.retired) return;
         entry.retired = true;
-        entry.timedOut = false;
+        // terminate() is asynchronous. A blocked rename can still complete
+        // until the worker actually exits, even though its caller timed out.
+        const finishingReceipt = [...entry.pending.values()].some(task => task.prefixReceipt);
+        entry.timedOut = finishingReceipt;
         for (const pending of entry.pending.values()) {
           if (pending.timer) clearTimeout(pending.timer);
           pending.reject(Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
@@ -1015,9 +1019,12 @@ function dispatchShadowTask(entry, payload, task) {
         entry.pending.clear();
         resetShadowWindow(entry);
         failShadowWaiters(entry, Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
-        entry.removeEntry?.();
+        if (!finishingReceipt) entry.removeEntry?.();
         entry.worker.terminate()
-          .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+          .then(() => {
+            entry.removeEntry?.();
+            recoverTimedOutShadowWorker(entry.root, entry.ownerToken);
+          })
           .catch(() => {});
       }, SHADOW_WORKER_RECOVERY_MS);
       entry.recoveryTimer.unref?.();
@@ -1054,7 +1061,7 @@ function drainShadowWaiters(entry) {
   if (!entry || entry.retired) return;
   while (entry.waiters.length && entry.inflightTasks < SHADOW_WORKER_MAX_INFLIGHT_TASKS) {
     const waiter = entry.waiters[0];
-    if (waiter.deferred) return;
+    if (waiter.deferred || (entry.timedOut && waiter.task.prefixReceipt)) return;
     // An oversized head may run alone once the window is empty.
     if (entry.inflightTasks > 0 && entry.inflightBytes + waiter.bytes > SHADOW_WORKER_MAX_INFLIGHT_BYTES) return;
     entry.waiters.shift();
@@ -1082,9 +1089,19 @@ function shadowWorkerTasks(entry) {
   return [...entry.pending.values(), ...entry.waiters.map(waiter => waiter.task)];
 }
 
-// Close admission synchronously. Already accepted waiters (including deferred
-// metrics) still dispatch on this FIFO until it drains or the worker fails.
+// Archive-only workers can hand off to a fresh FIFO immediately. An accepted
+// prefix receipt (including a retirement) must not land after its successor.
+// Keep that FIFO discoverable until this snapshot drains. Do not wait for
+// later arrivals or terminate a worker another owner has picked up.
 async function retireShadowWorkerEntry(entry) {
+  // Hard recovery owns the barrier until a terminating writer actually exits.
+  if (entry.retired) return;
+  const backlog = shadowWorkerTasks(entry);
+  if (backlog.some(task => task.prefixReceipt)) {
+    await Promise.allSettled(backlog.map(task => task.promise));
+    if (entry.retired || entry.retiring || entry.timedOut || entry.owners.size ||
+        entry.pending.size || entry.waiters.length) return;
+  }
   entry.retiring = true;
   entry.removeEntry();
   while (entry.pending.size || entry.waiters.length) {
@@ -1120,7 +1137,10 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     return Promise.reject(Object.assign(new Error("spine: engine disposed"), { code: "ESHADOWWORKER" }));
   }
   const entry = shadowWorkerFor(payload.shadow);
-  if (entry.timedOut) {
+  const prefixReceipt = payload.operation === "prefix-receipt";
+  // A later receipt may wait for a late acknowledgement. Never post it
+  // while the transaction is unresolved or accept work during termination.
+  if (entry.retired || (entry.timedOut && !prefixReceipt)) {
     return Promise.reject(Object.assign(new Error("spine: shadow worker is finishing a timed-out transaction"), { code: "ESHADOWWORKER" }));
   }
   entry.owners.add(engine.shadowWorkerOwner);
@@ -1130,7 +1150,8 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
-  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false, onMainThreadReclaim };
+  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
+    prefixReceipt, onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
@@ -2786,6 +2807,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   catalogCache = [];
   catalogPromise = null;
   disposed = false;
+
+  prefixReceiptBlocked(shadow) {
+    return shadowWorkers.get(String(shadow))?.timedOut === true;
+  }
+
+  writePrefixReceipt(shadow, sessionKey, receipt) {
+    return runShadowWorker(this, { operation: "prefix-receipt", shadow, sessionKey, receipt });
+  }
 
   get rawSeen() {
     if (this.rawSeenOverride) return this.rawSeenOverride;

@@ -362,3 +362,48 @@ test("leave first steps, retained injections, mismatched events and unknown shap
     assert.equal(compactPrefixMessages(x.session, x.messages), x.messages, String(edit));
   }
 });
+
+test("Windows cold write visibility follows the newest queued receipt, even when an earlier save fails",
+  { skip: process.platform !== "win32" }, async t => {
+    const { mkdtempSync, rmdirSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { readRecord, savePrefixRecord } = await import("../penro-session-file.js");
+    const dir = mkdtempSync(join(tmpdir(), "prefix-queue-"));
+    const previous = process.env.SPINE_SHADOW_DIR;
+    process.env.SPINE_SHADOW_DIR = dir;
+    t.after(() => {
+      if (previous === undefined) delete process.env.SPINE_SHADOW_DIR;
+      else process.env.SPINE_SHADOW_DIR = previous;
+      rmdirSync(dir);
+    });
+    const jobs = [];
+    const engine = { writePrefixReceipt(root, key, value) {
+      assert.equal(root, dir);
+      const job = Promise.withResolvers();
+      jobs.push({ ...job, key, value });
+      return job.promise;
+    } };
+    const id = "first", second = "other";
+    const older = savePrefixRecord(engine, id, { v: 2, through: 18 });
+    const newer = savePrefixRecord(engine, id, { v: 2, order: "" });
+    const sibling = savePrefixRecord(engine, second, { v: 2, through: 24 });
+    assert.deepEqual(jobs.map(j => j.key), [id, id, second]);
+    assert.equal(readRecord(id, true).order, "");
+    assert.throws(() => readRecord(id)); // never visible as a controls file
+    jobs[0].reject(new Error("failed"));
+    await assert.rejects(older, /failed/);
+    assert.equal(readRecord(id, true).order, "");
+    jobs[1].resolve();
+    await newer;
+    assert.throws(() => readRecord(id, true));
+    assert.equal(readRecord(second, true).through, 24);
+    // Rejecting the next post must not erase the first writer's ticket.
+    const later = savePrefixRecord(engine, second, { v: 2, through: 25 });
+    jobs[3].reject(new Error("post failed"));
+    await assert.rejects(later, /post failed/);
+    assert.equal(readRecord(second, true).through, 24);
+    jobs[2].resolve();
+    await sibling;
+    assert.throws(() => readRecord(second, true));
+  });
