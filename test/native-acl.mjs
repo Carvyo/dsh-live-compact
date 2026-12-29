@@ -66,3 +66,20 @@ try {
   rmSync(deepRoot, { recursive: true, force: true });
 }
 console.log("NTFS verified protected and inherited ACLs, including long files and directories");
+
+// Exercise the default path on an inherited, empty session, then re-open
+// it cold. The independent PowerShell check above reads the real NTFS DACL.
+const session = mkdtempSync(join(process.env.SPINE_SHADOW_DIR, "session & (100%) 中-"));
+try {
+  const env = { ...process.env, SPINE_WINDOWS_ACL_ENGINE: "" };
+  for (let i = 0; i < 2; i++) {
+    resetShadowAccessState();
+    tightenShadow(session, "dir", { env });
+    checkAcl(session, false);
+  }
+  const fresh = join(session, "inherited.txt");
+  writeShadowFile(fresh, "synthetic", { env });
+  checkAcl(fresh, true);
+} finally {
+  rmSync(session, { recursive: true, force: true });
+}

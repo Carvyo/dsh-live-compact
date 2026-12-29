@@ -698,9 +698,11 @@ presetEngines:
 
 Windows 会重新设置备份访问权限，失败时停止写备份并保留原工具输出。权限失败不再把宿主打退出，不退回 `chmod`，只提示一次；依赖该备份的修剪或切片跳过。主线程与受管 worker 共享本进程的权限熔断状态，worker 回收或重建不会解除熔断。
 
-双用户实测（Actions run `42367713007`，Windows 11 Enterprise ARM / Server 2022 x64）确认：`/inheritance:r /grant:r` 会留下其他主体的显式 ACE，第二个普通用户仍能读取备份。Windows 备份完整替换 DACL。慢存储、超大历史和共享目录压力仍属于后续观察范围。
+双用户实测（Actions run `42367713007`，Windows 11 Enterprise ARM / Server 2022 x64）确认：`/inheritance:r /grant:r` 会留下其他主体的显式 ACE，第二个普通用户仍能读取备份。因此旧目录中有额外显式权限时，仍要完整替换 DACL。慢存储、超大历史和共享目录压力仍属于后续观察范围。
 
-权限写入改为固定的 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（Windows PowerShell 5.1 / .NET Framework），使用 `-NoProfile -NonInteractive -Command`。脚本固定内嵌在已打包的 `shadow.js`，路径、SID、文件类型通过子进程环境传递，不拼进脚本。当前用户 SID 仍由固定 System32 `whoami.exe` 在各权限执行上下文获取并缓存，worker 重建后重新获取，脚本再对照自身 Windows 身份。新建受保护的 DACL，只允许当前用户、SYSTEM、Administrators 完全控制；目录 ACE 带 OI/CI，直接修正的文件 ACE 不带继承标志。只修改 DACL，不提权，不改 owner、group 或 SACL，不使用临时宽松 ACL。写后读取实际 DACL，核验保护位、完整 ACE 数量、SID、Allow、权限及继承标志，收到确认才缓存。工具失败、超时、SID 非法或读回不符都会熔断本进程后续备份，不回退到 chmod。
+默认检查备份根目录和下一层会话目录时，会先用固定的 System32 工具核实当前用户、目录属性和权限。普通本地目录已具备完整受保护的 DACL 时，只回读核对。只有允许项且全部来自继承时，用 `icacls.exe` 移除继承、设置白名单，再回读实际 DACL。继承权限本身不能作为放行依据。属性检查使用 `cmd.exe /d` 查询当前目录 `.`，命令固定，目录只通过工作目录传入。这些步骤与可能需要的 PowerShell 操作共用 15 秒权限检查预算，`whoami.exe` 仍单独限时 10 秒。
+
+目录有额外显式权限等情况时，沿用完整替换流程。文件、长路径、UNC 路径和显式选择的权限引擎也沿用原逻辑。PowerShell 使用固定的 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（Windows PowerShell 5.1 / .NET Framework），使用 `-NoProfile -NonInteractive -Command`。脚本固定内嵌在已打包的 `shadow.js`，路径、SID、文件类型通过子进程环境传递，不拼进脚本。目录快速检查会重新核对 `whoami.exe` 返回的 SID，PowerShell 脚本还会对照自身 Windows 身份。受保护的 DACL 只允许当前用户、SYSTEM、Administrators 完全控制；目录 ACE 带 OI/CI，直接修正的文件 ACE 不带继承标志。只修改 DACL，不提权，不改 owner、group 或 SACL，不使用临时宽松 ACL。写后读取实际 DACL，核验保护位、完整 ACE 数量、SID、Allow、权限及继承标志，收到确认才缓存。工具失败、超时、SID 非法或读回不符都会熔断本进程后续备份，不回退到 chmod。
 
 Windows 下归档目录较深时，恢复写入标记的完整路径可能达到 260 个字符。此时使用 Windows 扩展路径向权限工具传递目标，仍核验原文件身份和实际 DACL，无需修改系统长路径策略。
 

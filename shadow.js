@@ -3961,6 +3961,80 @@ function decodeWindowsSddl(buffer) {
   return buffer.toString("utf8");
 }
 
+// Keep the default 15 s ACL budget across the read-only probe, any grant,
+// its readback and (only before a mutation) the legacy PowerShell path.
+function directoryAclExecutor(execute) {
+  const deadline = performance.now() + 15000;
+  return (file, args, options) => {
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout > 0) {
+      const output = execute(file, args, { ...options, timeout: Math.min(options.timeout, timeout) });
+      if (performance.now() <= deadline) return output;
+    }
+    throw Object.assign(new Error("spine: directory ACL timeout"), { code: "ETIMEDOUT" });
+  };
+}
+
+// Only the configured store and its direct session directories use this
+// path. Keep explicit backends, files, long/UNC paths and legacy ACL repair
+// on the original paths. Never retry a failed mutation with another engine.
+function tryManagedDirectoryAcl(before, sid, env, execFile) {
+  const { absolute, canonical } = before;
+  const opts = { env, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 };
+  const checkTarget = () => {
+    if (!sameAccessEntry(before, accessEntry(absolute, "dir"))) {
+      throw new Error("spine: shadow permission target identity changed");
+    }
+  };
+  // lstat does not expose every Windows reparse tag. Ask for the attributes
+  // of "." only. No path, SID or other input is interpolated into the command.
+  const attrs = execFile(win32Tool("cmd.exe", env),
+    ["/d", "/q", "/e:on", "/v:off", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~aI"],
+    { ...opts, cwd: canonical });
+  checkTarget();
+  if (/l/i.test(attrs.trim())) throw new Error("spine: unsupported reparse target");
+  if (!/^d[-a]{10}$/i.test(attrs.trim())) return false;
+  const tool = win32Tool("icacls.exe", env);
+  const readDacl = () => {
+    const saved = join(tmpdir(), `dsh-shadow-dir-${randomBytes(16).toString("hex")}.sddl`);
+    // Read only the file we created, even if its temporary name is replaced.
+    const fd = openSync(saved, "wx+", 0o600);
+    try {
+      execFile(tool, [canonical, "/save", saved, "/L"], opts);
+      const text = decodeWindowsSddl(readFileSync(fd)).replace(/^\uFEFF/, "");
+      const record = /^([^\r\n]+)\r?\n(D:[^\r\n]+)\r?\n?$/.exec(text);
+      if (!record || record[1] !== basename(canonical)) throw new Error("spine: unexpected directory ACL record");
+      return record[2];
+    } finally {
+      closeSync(fd);
+      try { unlinkSync(saved); } catch {}
+    }
+  };
+  const current = readDacl();
+  checkTarget();
+  // An exact protected descriptor already meets the same readback test.
+  // An inherited one only selects the writer, never authorizes a backup.
+  const verified = dacl => /^D:P(?:AI)?\([^:]+$/.test(dacl) && verifyWindowsSddlDacl(dacl, sid, "dir").ok;
+  if (verified(current)) return true;
+  if (!/^D:(?:AI)?(?:\(A;(?:OI|CI|IO|NP)*ID;[^;()]+;;;[^;()]+\))+$/.test(current)) return false;
+  const args = [canonical, "/inheritance:r", "/L"];
+  for (const trustee of shadowAccessPlan("win32", sid, "dir").allow) {
+    args.push("/grant:r", `*${trustee}:(OI)(CI)F`);
+  }
+  execFile(tool, args, opts);
+  checkTarget();
+  if (!verified(readDacl())) throw new Error("spine: shadow directory DACL verification failed");
+  return true;
+}
+
+function confirmDirectoryAcl(path, before) {
+  const after = accessEntry(path, "dir");
+  if (!sameAccessEntry(before, after)) throw new Error("spine: shadow permission target identity changed");
+  rememberLockedEntry(lockedDirs, after.absolute, after);
+  rememberLockedEntry(lockedDirs, after.canonical, after);
+  return true;
+}
+
 function normalizeSddlSid(trustee) {
   if (trustee === "SY") return "S-1-5-18";
   if (trustee === "BA") return "S-1-5-32-544";
@@ -4140,8 +4214,14 @@ export function defaultShadowAccessRunner({
     throw error;
   }
 
+  const root = kind === "dir" && resolve(shadowDirectory(env));
+  const directory = root && resolve(path);
+  const managedDirectory = root && !windowsAclUseIcacls && !envValue(env, "SPINE_WINDOWS_ACL_ENGINE") &&
+    (directory === root || dirname(directory) === root);
+  // The native path has no PowerShell WindowsIdentity check. Reconfirm the
+  // current SID in a fresh System32 child before reusing a cached identity.
   let sid = cachedSid;
-  if (!sid) {
+  if (!sid || managedDirectory) {
     let identity = "";
     try {
       identity = execFile(whoamiPath, ["/user", "/fo", "csv", "/nh"], {
@@ -4157,7 +4237,7 @@ export function defaultShadowAccessRunner({
       throw error;
     }
     const match = String(identity ?? "").match(/^"(?:[^"\r\n]|"")*","(S-1-[\d-]+)"\s*$/);
-    if (!match || !validWindowsSid(match[1])) {
+    if (!match || !validWindowsSid(match[1]) || (sid && match[1] !== sid)) {
       const error = new Error("spine: cannot determine current Windows user SID");
       error.step = "whoami";
       tripFuse(error, "whoami", path, kind);
@@ -4176,6 +4256,19 @@ export function defaultShadowAccessRunner({
     // Node can create recovery markers beyond MAX_PATH even when the native
     // ACL tools cannot open their ordinary spelling. Keep identity/cache keys unchanged.
     const aclPath = before.canonical.length >= 260 ? win32.toNamespacedPath(before.canonical) : before.canonical;
+    // Local Administrator may be serialized as LA rather than an exact SID.
+    if (managedDirectory && !sid.endsWith("-500") &&
+        before.canonical.length < 260 && !before.canonical.startsWith("\\\\")) {
+      execFile = directoryAclExecutor(execFile);
+      let verified;
+      try {
+        verified = tryManagedDirectoryAcl(before, sid, env, execFile);
+      } catch (error) {
+        error.__shadowAclExecFailed = true;
+        throw error;
+      }
+      if (verified) return confirmDirectoryAcl(path, before);
+    }
     const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
       !/^DSH_SHADOW_ACL_(PATH|KIND|SID)$/i.test(key)));
     Object.assign(childEnv, {
@@ -4221,6 +4314,7 @@ export function defaultShadowAccessRunner({
       }
       if (String(result).trim() !== "DSH_SHADOW_ACL_OK") throw new Error("spine: shadow DACL verification not confirmed");
     }
+    if (kind === "dir") return confirmDirectoryAcl(path, before);
     const after = accessEntry(path, kind);
     if (!sameAccessEntry(before, after)) {
       const err = new Error("spine: shadow permission target identity changed");
@@ -4229,12 +4323,7 @@ export function defaultShadowAccessRunner({
       }
       throw err;
     }
-    if (kind === "dir") {
-      rememberLockedEntry(lockedDirs, after.absolute, after);
-      rememberLockedEntry(lockedDirs, after.canonical, after);
-    } else {
-      rememberLockedEntry(lockedFiles, after.canonical, after);
-    }
+    rememberLockedEntry(lockedFiles, after.canonical, after);
   } catch (error) {
     error.step = kind === "file" ? "file" : "dir";
     if (!isTransientShadowIoError(error) && error?.__shadowSharedFileDisplaced !== true) {

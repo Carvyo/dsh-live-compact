@@ -5,7 +5,8 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import Spine from "../index.js";
 import { captureOwnedToolResult, contentHash, rawName, readRawToolResult } from "../raw.js";
@@ -89,6 +90,146 @@ test("paths travel as environment data with one fixed PowerShell program", (t) =
   assert.equal(Object.keys(f.calls[2].options.env).filter((key) => /^dsh_shadow_acl_path$/i.test(key)).length, 1);
   assert.equal(Object.keys(f.calls[2].options.env).filter((key) => /^dsh_shadow_acl_sid$/i.test(key)).length, 1);
 });
+
+const protectedDir = `D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;${SID})`;
+const inheritedDir = "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
+
+function managedFixture(t, { initial = inheritedDir, actual = protectedDir, attrs = "d----------", onStep } = {}) {
+  const f = fixture(t);
+  const steps = [], saves = [], budgets = [], grants = new Set();
+  const env = { ...ENV, SPINE_SHADOW_DIR: f.dir };
+  const access = {
+    platform: "win32", env,
+    execFile(file, args, options) {
+      if (file === win32Tool("whoami.exe", env)) return f.access.execFile(file, args, options);
+      const step = file === win32Tool("cmd.exe", env) ? "attributes"
+        : file === win32Tool("icacls.exe", env) ? args[1] : "powershell";
+      steps.push(step);
+      budgets.push(options.timeout);
+      onStep?.(step, f, args, options);
+      if (step === "attributes") {
+        assert.deepEqual(args, ["/d", "/q", "/e:on", "/v:off", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~aI"]);
+        return attrs;
+      }
+      if (step === "/save") {
+        const saved = args[2];
+        saves.push(saved);
+        const dacl = grants.has(args[0]) ? actual : initial;
+        writeFileSync(saved, `\uFEFF${basename(args[0])}\r\n${dacl}\r\n`, "utf16le");
+        return "";
+      }
+      if (step === "/inheritance:r") {
+        grants.add(args[0]);
+        assert.deepEqual(args.slice(1), ["/inheritance:r", "/L",
+          "/grant:r", `*${SID}:(OI)(CI)F`, "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"]);
+        return "";
+      }
+      assert.equal(file, win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", env));
+      return "DSH_SHADOW_ACL_OK";
+    },
+  };
+  t.after(() => assert.ok(saves.every(p => !existsSync(p))));
+  return { ...f, access, steps, budgets };
+}
+
+test("managed root and session protect inherited ACLs without PowerShell and bind the cache to the verified target", t => {
+  const f = managedFixture(t);
+  ensureShadowDir(f.dir, f.access);
+  const session = join(f.dir, "test & (100%) 中");
+  ensureShadowDir(session, f.access);
+  ensureShadowDir(session, f.access);
+  const one = ["attributes", "/save", "/inheritance:r", "/save"];
+  assert.deepEqual(f.steps, [...one, ...one]);
+  assert.equal(f.calls.length, 2, "confirm SID for each cold directory");
+  assert.ok(f.budgets.every(b => b > 0 && b <= 15000));
+  assert.equal(shadowAccessFused(), false);
+});
+
+test("exact protected directory needs only readback, while legacy files and explicit engines retain their original backend", t => {
+  const f = managedFixture(t, { initial: protectedDir });
+  ensureShadowDir(f.dir, f.access);
+  assert.deepEqual(f.steps, ["attributes", "/save"]);
+  const file = join(f.dir, "legacy.txt");
+  writeFileSync(file, "old");
+  tightenShadow(file, "file", f.access);
+  f.access.env.SPINE_WINDOWS_ACL_ENGINE = "powershell";
+  ensureShadowDir(join(f.dir, "explicit"), f.access);
+  assert.deepEqual(f.steps.slice(2), ["powershell", "powershell"]);
+});
+
+test("legacy explicit ACEs go to the full PowerShell replacement before any grant", t => {
+  const f = managedFixture(t, { initial: inheritedDir + "(A;OICI;FA;;;WD)" });
+  ensureShadowDir(f.dir, f.access);
+  assert.deepEqual(f.steps, ["attributes", "/save", "powershell"]);
+});
+
+test("a directory reparse tag cannot authorize an ACL change", t => {
+  const f = managedFixture(t, { attrs: "d-------l--" });
+  assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
+  assert.deepEqual(f.steps, ["attributes"]);
+  assert.equal(shadowAccessFused(), true);
+});
+
+test("one deadline covers all native steps and a late success is refused", t => {
+  let now = 0;
+  const clock = t.mock.method(performance, "now", () => now);
+  try {
+    const f = managedFixture(t, { onStep() { now += 4000; } });
+    assert.throws(() => ensureShadowDir(f.dir, f.access),
+      error => error.code === "ESHADOWACCESS" && error.cause?.code === "ETIMEDOUT");
+    assert.deepEqual(f.budgets, [15000, 11000, 7000, 3000]);
+    assert.equal(shadowAccessFused(), true);
+  } finally { clock.mock.restore(); }
+});
+
+test("a different SID on the next cold directory stops before any ACL action", t => {
+  const f = managedFixture(t, { initial: protectedDir });
+  ensureShadowDir(f.dir, f.access);
+  const execute = f.access.execFile;
+  f.access.execFile = (file, args, opts) => file === win32Tool("whoami.exe", ENV)
+    ? '"user2","S-1-5-21-100-200-300-1002"' : execute(file, args, opts);
+  assert.throws(() => ensureShadowDir(join(f.dir, "session"), f.access), { code: "ESHADOWACCESS", step: "whoami" });
+  assert.deepEqual(f.steps, ["attributes", "/save"]);
+  assert.equal(shadowAccessFused(), true);
+});
+
+for (const [label, actual] of [
+  ["inherited", inheritedDir], ["missing SID", "D:P(A;OICI;FA;;;SY)"], ["extra trustee", protectedDir + "(A;OICI;FA;;;WD)"],
+  ["wrong flags", protectedDir.replace("OICI", "OI")], ["deny", protectedDir.replace("(A;", "(D;")],
+  ["wrong rights", protectedDir.replace("FA", "FR")], ["extra record", protectedDir + "\r\nother\r\n" + protectedDir],
+]) {
+  test(`managed directory refuses ${label} on readback without a second writer`, t => {
+    const f = managedFixture(t, { actual });
+    const file = join(f.dir, "secret.txt");
+    assert.throws(() => writeShadowFile(file, "secret", f.access), { code: "ESHADOWACCESS" });
+    assert.equal(shadowAccessFused(), true);
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(f.steps, ["attributes", "/save", "/inheritance:r", "/save"]);
+  });
+}
+
+for (const fault of ["timeout", "swap", "missing readback", "grant denied", "swapped after grant"]) {
+  test(`managed directory ${fault} refuses backup and trips the fuse`, t => {
+    let saves = 0;
+    const f = managedFixture(t, { onStep(step, target) {
+      if (step === "/inheritance:r" && fault === "grant denied") throw Object.assign(new Error("denied"), { code: "EACCES" });
+      if (step !== "/save") return;
+      saves++;
+      if (fault === "timeout") throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+      if (fault === "swap" || (fault === "swapped after grant" && saves === 2)) {
+        renameSync(target.dir, target.dir + "-old");
+        mkdirSync(target.dir);
+      }
+      if (fault === "missing readback" && saves === 2) throw Object.assign(new Error("readback unavailable"), { code: "EIO" });
+    } });
+    assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
+    assert.equal(shadowAccessFused(), true);
+    const expected = ["attributes", "/save"];
+    if (fault !== "timeout" && fault !== "swap") expected.push("/inheritance:r");
+    if (fault === "missing readback" || fault === "swapped after grant") expected.push("/save");
+    assert.deepEqual(f.steps, expected);
+  });
+}
 
 test("legacy raw and meta files each require replacement even under a confirmed parent; no sweep", (t) => {
   const f = fixture(t);
