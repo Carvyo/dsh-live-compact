@@ -54,6 +54,20 @@ async function ingressTask(payload) {
 let reclaimGate = null;
 
 async function handle(id, payload) {
+  // A receipt is independent of a raw Shadow transaction. Never substitute
+  // a raw save, reclaim storage or expose a directory name on failure.
+  if (managed && payload?.operation === "prefix-receipt") {
+    try {
+      const { shadow, sessionKey, receipt } = payload;
+      if (shadow !== shadowDirectory() || shadowAccessFused()) throw Error("Shadow receipt unavailable");
+      const { saveRecord } = await import("./penro-session-file.js");
+      saveRecord(sessionKey, receipt, true);
+      parentPort.postMessage({ id, ok: true });
+    } catch {
+      parentPort.postMessage({ id, ok: false, error: { code: "EPREFIX", message: "Prefix receipt unavailable" } });
+    }
+    return;
+  }
   if (!managed) registerSelfWorkerOwner();
   try {
     if (managed && payload.operation === "table-change") {

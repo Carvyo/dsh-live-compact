@@ -310,6 +310,83 @@ try {
   await disposeNext();
   assert.ok(successor.terminated);
 
+  // A receipt queued by a previous owner must finish before the successor's
+  // watermark or retirement, even when disposal and reopen overlap.
+  enter("prefix receipt handoff");
+  {
+    let disposeOld, disposeNew;
+    const oldOwner = await setup({ after(fn) { disposeOld = fn; } });
+    const newOwner = await setup({ after(fn) { disposeNew = fn; } }, {}, undefined, process.env.SPINE_SHADOW_DIR);
+    const receipt = (owner, value) => owner.engine.writePrefixReceipt(process.env.SPINE_SHADOW_DIR, "shared", value);
+    const first = receipt(oldOwner, { through: 55 });
+    const queue = workers.at(-1);
+    const leavingOld = disposeOld();
+    await tick();
+    assert.ok(oldOwner.engine.disposed);
+    const latest = receipt(newOwner, { through: 65 });
+    const invalidation = receipt(newOwner, { order: "" });
+    assert.equal(workers.at(-1), queue);
+    assert.deepEqual(queue.posts.map(p => p.payload.receipt), [{ through: 55 }, { through: 65 }, { order: "" }]);
+    queue.complete(0);
+    await Promise.all([first, leavingOld]);
+    assert.ok(!queue.terminated);
+    queue.complete(1);
+    queue.complete(2);
+    await Promise.all([latest, invalidation]);
+    await disposeNew();
+    assert.ok(queue.terminated);
+  }
+
+  enter("prefix receipt timeout and recovery");
+  {
+    let dispose;
+    const { engine } = await setup({ after(fn) { dispose = fn; } });
+    const root = process.env.SPINE_SHADOW_DIR;
+    const post = through => engine.writePrefixReceipt(root, "shared", { through });
+    const nativeTimer = globalThis.setTimeout;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : nativeTimer(fn, ms, ...args);
+    try {
+      const first = post(55);
+      const queue = workers.at(-1);
+      timers.shift()();
+      await assert.rejects(first, { code: "ESHADOWWORKER" });
+      assert.ok(engine.prefixReceiptBlocked(root));
+      const successor = post(65);
+      assert.equal(queue.posts.length, 1);
+      queue.complete(0);
+      assert.equal(queue.posts[1].payload.receipt.through, 65);
+      queue.complete(1);
+      await successor;
+      assert.ok(!engine.prefixReceiptBlocked(root));
+
+      timers.length = 0;
+      const stalled = post(75);
+      timers.shift()();
+      await assert.rejects(stalled, { code: "ESHADOWWORKER" });
+      const after = post(85);
+      const exit = Promise.withResolvers();
+      let terminations = 0;
+      queue.terminate = () => { terminations++; return exit.promise; };
+      timers.shift()();
+      await assert.rejects(after, { code: "ESHADOWWORKER" });
+      await assert.rejects(post(95), { code: "ESHADOWWORKER" });
+      assert.equal(queue.posts.length, 3);
+      assert.equal(workers.at(-1), queue);
+      assert.ok(engine.prefixReceiptBlocked(root));
+      await dispose();
+      assert.equal(terminations, 1);
+      assert.ok(engine.prefixReceiptBlocked(root));
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await tick();
+      assert.ok(!engine.prefixReceiptBlocked(root));
+    } finally {
+      globalThis.setTimeout = nativeTimer;
+    }
+  }
+
   threads.Worker = HeldWorker;
   syncBuiltinESMExports();
   await siblingDisposal();

@@ -88,7 +88,10 @@ export function hybridSettings(config = {}, env = process.env) {
     penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
     activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
     showStatusPill: bool(config.showStatusPill, undefined, HYBRID_DEFAULTS.showStatusPill),
-    firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
+    // One setting for both boundaries. Accept a compact-only trial config
+    // when no canonical value was saved; an explicit false always wins.
+    firstStepPrefix: bool(plain(config.firstStepPrefix) ?? config.compactPrefix,
+      env?.SPINE_FIRST_STEP_PREFIX ?? env?.SPINE_COMPACT_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
@@ -98,7 +101,7 @@ export function hybridSettings(config = {}, env = process.env) {
 }
 
 const PLUGIN_KEYS = new Set([
-  ...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", "engineMode",
+  ...Object.keys(HYBRID_DEFAULTS), "compactPrefix", "takeoverPresets", "forceCurrentModel", "engineMode",
   "appendOnlyReasoningGuard", "statelessResponsesRoutes", "presetEngines", "summaryProfile", "implicitHeadroomTokens", ...Object.keys(DEFAULTS),
 ]);
 
@@ -246,7 +249,7 @@ export function configSchema(z, stockSchema) {
       .hidden().volatile(),
     implicitHeadroomTokens: z.boolean().hidden().volatile(),
     showStatusPill: z.boolean().description("显示输入栏压缩状态。关闭后停止轮询，不影响压缩和命令。").volatile(),
-    firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
+    firstStepPrefix: z.boolean().description("前缀缓存优化（默认关闭）。新会话和独立子代理首轮优先写入共享指令，旧会话在下次原生大压缩后自动尝试复用已核实的指令和技能目录，不改写已有记录。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),

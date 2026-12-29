@@ -258,7 +258,7 @@ test("native slot exposes takeover, common and advanced fields", () => {
   for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
-  assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "前缀缓存优化");
   assert.equal(selectOf(ui, "takeoverPresets").props.value, "");
   assert.equal(textContent(selectOf(ui, "takeoverPresets").children[0]), "继承 · 全部预设");
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").disabled, false);
@@ -997,6 +997,11 @@ test("bilingual search spans sections and never drops or commits a hidden draft"
   change(searchBox(ui), "  PREFIX  ");
   assert.deepEqual(visible(ui), ["basic"]);
   assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-firstStepPrefix"]);
+  for (const query of ["前缀缓存优化", "首轮前缀优化", "大压缩前缀复用", "compactPrefix",
+                       "First-step prefix optimization", "Reuse prefix after compaction"]) {
+    change(searchBox(ui), query);
+    assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-firstStepPrefix"]);
+  }
   change(searchBox(ui), "折叠");
   assert.deepEqual(visible(ui), ["archive"]);
   change(searchBox(ui), "cut threshold");
@@ -1292,4 +1297,19 @@ test("building the dock preserves bundle line endings and blank lines", async (t
       }
     }
   }
+});
+
+test("a compact-only trial setting appears as inherited without saving a second toggle", async () => {
+  const ui = harness({ user: { compactPrefix: true } });
+  const field = () => selectOf(ui, "firstStepPrefix");
+  assert.equal(field().props.value, "");
+  assert.match(textContent(field().children[0]), /继承 · 开启/);
+  assert.deepEqual(ui.writes, []);
+  change(field(), "false");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["firstStepPrefix"], value: false }]);
+  ui.dispose();
+  const forced = harness({ user: { compactPrefix: true }, base: { firstStepPrefix: false } });
+  assert.match(textContent(selectOf(forced, "firstStepPrefix").children[0]), /继承 · 关闭/);
+  forced.dispose();
 });

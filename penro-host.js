@@ -1,7 +1,10 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { agentLoopMarkers } from "./adapter.js";
-import { hybridSettings } from "./settings.js";
+import { compactPrefixMessages } from "./compact-prefix.js";
+import { confirmedPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
+import { opaquePrefixMessage, prefixRoute } from "./penro-route.js";
+import { hybridSettings, routeSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
@@ -224,6 +227,98 @@ function sessionController(engine, agent, pairing) {
   return (state.penro ??= new PenroSessionController(engine, state, pairing).configure(agent));
 }
 
+const liveStreams = new WeakMap();
+const legacyScope = Object.freeze({ first: 0 });
+
+// Treat continuation handles and opaque adapter metadata conservatively,
+// including when the global editing guard was explicitly relaxed.
+function continuing(route) {
+  return route?.previous_response_id != null || route?.previousResponseId != null ||
+    route?.conversation != null || route?.conversationId != null || route?.conversation_id != null ||
+    (route?.store != null && route.store !== false);
+}
+
+// A native Responses compaction route owns its wire prefix, including the
+// first request before it returns a signed item. Check the exact route only.
+function nativeRoute(config, options) {
+  const rows = config?.responsesCompactionRoutes;
+  const list = typeof rows?.get === "function" ? rows.get() : rows;
+  return Array.isArray(list) && list.some(row =>
+    row?.provider === options.provider && row?.model === options.model);
+}
+
+function permitPrefix(engine, agent, state, options) {
+  if (paused(state) || state.guardedRequest || !hybridSettings(engine.liveConfig).firstStepPrefix ||
+      options.signal?.aborted || options.sessionId !== agent.session.id ||
+      routeSettings(engine.liveConfig).appendOnlyReasoningGuard === "on" ||
+      nativeRoute(engine.liveConfig, options) || continuing(options) || continuing(agent.options) ||
+      continuing(agent.session.requestHeader?.()?.config) || continuing(agent.session.requestContext?.()) ||
+      options.messages.some((m, i) => opaquePrefixMessage(m, options.messages, i, options))) return false;
+  return prefixRoute(engine, agent, options);
+}
+
+function prefixRequest(engine, agent, state, options, request, markers, active, scope) {
+  const { session } = agent;
+  const checkpoint = options.messages[1];
+  if (checkpoint?.source?.kind !== "compact-checkpoint" || !markers.markAgentLoopRequest) return request;
+  // A suffix-only grant cannot move the head. Never recompute that decision
+  // at a different point in the host's stream or issue an extra model call.
+  const route = scope?.first === 0 && active(engine) && permitPrefix(engine, agent, state, options);
+  if (!route) {
+    leavePrefix(session, checkpoint, "guarded", original(engine));
+    return request;
+  }
+  if (!mayProject(session, checkpoint, original(engine))) return request;
+  const ordered = compactPrefixMessages(session, options.messages, stable =>
+    stable.every(item => options.messages.some(message => message.id === item.id)));
+  if (ordered === options.messages) {
+    leavePrefix(session, checkpoint, "unchanged", original(engine));
+    return request;
+  }
+  const stable = ordered.slice(1, ordered.indexOf(checkpoint));
+  // Penro may already have appended a notice. Leave it, the original
+  // request marker and the prepared registration in their own roles.
+  const messages = request === options ? ordered : Object.freeze([...ordered, ...request.messages.slice(options.messages.length)]);
+  let projected;
+  try {
+    projected = Object.freeze(markers.markAgentLoopRequest({ ...request, messages }));
+  } catch { /* A host marker that cannot be copied must not alter dispatch. */ }
+  if (projected?.messages !== messages || projected.sessionId !== session.id) {
+    leavePrefix(session, checkpoint, "guarded", original(engine));
+    return request;
+  }
+  if (!stagePrefix(session, checkpoint, stable, route, {
+    owner: new WeakRef(original(engine)), active: new WeakRef(active), agent: new WeakRef(original(agent)),
+    signal: options.signal && new WeakRef(options.signal),
+  })) return request;
+  return projected;
+}
+
+export function prefixSummary(engine, agent, session, selected, options) {
+  try {
+    const checkpoint = selected?.[1];
+    if (checkpoint?.source?.kind !== "compact-checkpoint" || options.messages?.length !== selected.length + 1 ||
+        agent.session !== session || !owns(engine, agent)) return options;
+    // Manual compact commands arrive through a Cordis proxy. Ask the
+    // registered engine for the real service before checking the stream slot.
+    const llm = original(original(engine).hostService("llm"));
+    const live = liveStreams.get(llm.streamWithRegistration ?? llm.stream);
+    const state = engine.sessionState.get(session.id);
+    if (!state || !live?.active(engine) || !currentAgent(engine, agent, live.pairing)) return options;
+    const route = permitPrefix(engine, agent, state, options);
+    if (!route) return options;
+    const history = options.messages.slice(0, -1);
+    if (!history.every((m, i) => m === selected[i])) return options;
+    const ordered = compactPrefixMessages(session, history, stable =>
+      confirmedPrefix(session, checkpoint, stable, route, original(engine), original(agent)));
+    if (ordered === history || (engine.historyEditScope &&
+        engine.historyEditScope(agent, undefined, "request")?.first !== 0)) return options;
+    return { ...options, messages: [...ordered, options.messages.at(-1)] };
+  } catch {
+    return options;
+  }
+}
+
 // Cordis waterfall next() takes *no* arguments. Changing the request inside a
 // listener cannot change the final closure. Intercept the one instance dispatch
 // immediately before the waterfall, preserving the host's prepared registration.
@@ -231,6 +326,9 @@ function wrap(llm, engines, pairing, markers) {
   const key = typeof llm.streamWithRegistration === "function" ? "streamWithRegistration" : "stream";
   const descriptor = Object.getOwnPropertyDescriptor(llm, key);
   const dispatch = llm[key];
+  const active = (owner, agent) => llm[key] === wrapped &&
+    (engines.has(owner) || Array.from(engines).some(e => original(e) === original(owner))) &&
+    (!agent || (currentAgent(owner, agent, pairing) && owns(owner, agent)));
   function wrapped(options, ...rest) {
     let request = options;
     if (options?.sessionId && Array.isArray(options.messages) && markers.isAgentLoopRequest?.(options)) {
@@ -239,11 +337,15 @@ function wrap(llm, engines, pairing, markers) {
         const agent = pairing.liveAgent(state);
         if (!currentAgent(engine, agent, pairing) || !owns(engine, agent)) continue;
         let controller;
+        // The legacy guard records its decision on state.guardedRequest.
+        // A scoped engine must supply its own grant inside this dispatch.
+        const scope = engine.historyEditScope ? null : legacyScope;
         try {
           controller = sessionController(engine, agent, pairing);
           if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
+            request = prefixRequest(engine, agent, state, options, request, markers, active, scope);
             break;
           }
           const text = controller.notice(agent, options);
@@ -256,6 +358,7 @@ function wrap(llm, engines, pairing, markers) {
             request = Object.freeze(markers.markAgentLoopRequest({ ...options, messages }));
             controller.l3SinceAttach.notices++;
           }
+          request = prefixRequest(engine, agent, state, options, request, markers, active, scope);
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
         } finally {
@@ -268,7 +371,9 @@ function wrap(llm, engines, pairing, markers) {
     return Reflect.apply(dispatch, this, [request, ...rest]);
   }
   Object.defineProperty(llm, key, { configurable: true, writable: true, value: wrapped });
+  if (markers.isAgentLoopRequest && markers.markAgentLoopRequest) liveStreams.set(wrapped, { active, pairing });
   return () => {
+    liveStreams.delete(wrapped);
     if (llm[key] !== wrapped) return;
     if (descriptor) Object.defineProperty(llm, key, descriptor);
     else delete llm[key];
