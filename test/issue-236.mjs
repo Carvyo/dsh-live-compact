@@ -58,22 +58,48 @@ test("#236 recovery protects only the matching uncertain or live pending file", 
   for (const path of [orphan, orphan + ".pending", unrelated]) assert.ok(!existsSync(path));
 });
 
-test("#236 recovery scans a retired directory a bounded number of times", t => {
-  const { root, plant, admit } = fixture(t);
-  for (let i = 0; i < 96; i++) plant("many", dead, 128, "cut-" + i + "-abcdef12.txt");
-  const read = fs.readdirSync;
-  let scans = 0;
-  const mock = t.mock.method(fs, "readdirSync", (dir, ...rest) => {
-    if (dir === join(root, "many")) scans++;
-    return read(dir, ...rest);
+for (const links of ["native", "constant"]) for (const order of ["sorted", "reversed", "shuffled"]) {
+  test(`#236 recovery scans a retired directory a bounded number of times (${links} nlink, ${order})`, t => {
+    const { root, plant, admit } = fixture(t);
+    const dir = join(root, "many");
+    for (let i = 0; i < 96; i++) plant("many", dead, 128, "cut-" + i + "-abcdef12.txt");
+    const read = fs.readdirSync, stat = fs.lstatSync;
+    let scans = 0, seed = 236;
+    const listing = t.mock.method(fs, "readdirSync", (path, ...args) => {
+      const names = read(path, ...args);
+      if (path !== dir) return names;
+      scans++;
+      names.sort();
+      if (order === "reversed") names.reverse();
+      if (order === "shuffled") {
+        for (let i = names.length - 1; i > 0; i--) {
+          seed = (seed * 16807) % 2147483647;
+          const j = seed % (i + 1);
+          [names[i], names[j]] = [names[j], names[i]];
+        }
+      }
+      return names;
+    });
+    // Removing regular files need not change directory size or link count.
+    const metadata = links === "constant" && t.mock.method(fs, "lstatSync", (path, ...args) => {
+      const info = stat(path, ...args);
+      if (path === dir && args[0]?.bigint) Object.assign(info, { size: 4096n, nlink: 2n });
+      return info;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = admit();
+      assert.equal(result.ok, true);
+      assert.equal(result.deleted, 85);
+      t.diagnostic(`${result.deleted} deletions, ${scans} scans`);
+      assert.ok(scans > 0 && scans <= 4, String(scans));
+    } finally {
+      listing.mock.restore();
+      if (metadata) metadata.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
-  syncBuiltinESMExports();
-  try {
-    const result = admit();
-    assert.ok(result.ok && result.deleted > 60);
-    assert.ok(scans > 0 && scans < 10, String(scans));
-  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
-});
+}
 
 for (const [count, raw] of [[16], [32], [64], [128], [32, true]]) {
   test(`#236 recovery verifies dead participants linearly across ${count} ${raw ? "raw" : "cut"} unlinks`, t => {
@@ -138,7 +164,15 @@ for (const count of [16, 32, 64, 128]) {
   });
 }
 
-for (const raw of [false, true]) test(`#236 direct registration during native ${raw ? "raw" : "cut"} unlink with constant directory size and nlink`, t => {
+for (const { pid, raw, direct, after = 1 } of [
+  { pid: process.pid },
+  { pid: process.ppid },
+  { pid: process.pid, raw: true, direct: true },
+  { pid: process.ppid, raw: true, direct: true },
+  { pid: process.ppid, after: 2 },
+  { pid: process.ppid, direct: true, after: 2 },
+]) test(
+  `#236 ${direct ? "direct marker" : "registration"} during native ${raw ? "raw" : "cut"} unlink ${after} with constant directory size and nlink (${pid === process.pid ? "self" : "peer"})`, t => {
   const { root, plant, admit } = fixture(t);
   const dir = join(root, "retired");
   const files = [1, 2, 3].map(i => plant("retired", dead, cap,
@@ -150,20 +184,25 @@ for (const raw of [false, true]) test(`#236 direct registration during native ${
   // Leave unlinkSync native. Join between the syscall and its first directory snapshot.
   const mock = t.mock.method(fs, "lstatSync", (path, ...args) => {
     if (path !== dir || !args[0]?.bigint) return stat(path, ...args);
-    if (!joined && files.some(file => !existsSync(file))) {
+    if (!joined && files.filter(file => !existsSync(file)).length === after) {
       joined = true;
-      if (raw) writeFileSync(join(dir, ".spine-participant-" + process.pid), "");
-      else registerShadowParticipant(dir);
+      if (direct) writeFileSync(join(dir, ".spine-participant-" + pid), "");
+      else registerShadowParticipant(dir, pid);
     }
-    return Object.assign(stat(path, ...args), { size: 4096n, nlink: 2n });
+    const info = Object.assign(stat(path, ...args), { size: 4096n, nlink: 2n });
+    // withShadowRoot serializes coordinated peers across processes, and participantEpoch tracks local joins.
+    // From unlink 2 onward, detecting a lock-bypassing peer file with frozen directory stats requires O(N) readdir per unlink.
+    if (after === 1 || !direct) info.mtimeNs = info.ctimeNs = 0n;
+    else if (joined) info.mtimeNs += 1_000_000_000n;
+    return info;
   });
   syncBuiltinESMExports();
   try {
     const result = admit();
     assert.ok(joined);
-    assert.equal(result.deleted, 1);
+    assert.equal(result.deleted, after);
     assert.equal(result.ok, false);
-    assert.equal(files.filter(file => existsSync(file)).length, 2);
+    assert.equal(files.filter(file => existsSync(file)).length, files.length - after);
     if (raw) assert.ok(files.every(file => existsSync(file + ".meta.json")));
   } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
@@ -292,12 +331,17 @@ test("#236 a concurrent process cannot publish during reclaimed-session selectio
   const { root, plant, admit } = fixture(t);
   const file = plant("retired", dead, cap);
   const child = `
-    import { withShadowRoot } from ${JSON.stringify(new URL("../shadow.js", import.meta.url))};
-    try { withShadowRoot(process.argv[1], () => process.exitCode = 1); }
-    catch (e) { if (e.code !== "ESHADOWBUSY") throw e; }
+    import { registerShadowParticipant, withShadowRoot } from ${JSON.stringify(new URL("../shadow.js", import.meta.url))};
+    for (const action of [
+      () => withShadowRoot(process.argv[1], () => {}),
+      () => registerShadowParticipant(process.argv[2]),
+    ]) {
+      try { action(); process.exitCode = 1; }
+      catch (e) { if (e.code !== "ESHADOWBUSY") throw e; }
+    }
   `;
   withShadowRoot(root, () => {
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", child, root], {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", child, root, join(root, "retired")], {
       encoding: "utf8", timeout: 10000,
     });
     assert.equal(result.status, 0, result.stderr);
