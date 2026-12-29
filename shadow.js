@@ -2449,16 +2449,22 @@ function claimAbsentSessionOwner(dir, owner, access, root) {
 const PARTICIPANT = ".spine-participant-";
 
 export function registerShadowParticipant(dir, pid = process.pid) {
-  const path = join(dir, PARTICIPANT + pid);
+  // Standalone registrations must serialize with recovered writers too.
+  // A registration inside this transaction invalidates its participant proofs
+  // even if the filesystem gives both directory changes the same timestamp.
+  if (!rotationScope) return withShadowRoot(shadowRootForDir(dir), () => registerShadowParticipant(dir, pid));
+  const path = scopedFile(join(dir, PARTICIPANT + pid), rotationScope.root);
+  if (!path) throw coordinationError(new Error("shadow participant outside root"));
+  rotationScope.participantEpoch = (rotationScope.participantEpoch ?? 0) + 1;
   touchExclusive(path);
   if (!shadowFileIdentity(path)) throw coordinationError(new Error("invalid shadow participant"));
 }
 
-function participantLive(dir, alive, index) {
+function participantLive(dir, alive, index, read = readdirSync) {
   try {
     const snapshot = index?.(dir);
     if (snapshot?.participantLive !== undefined) return snapshot.participantLive;
-    for (const name of snapshot ? snapshot.participants : readdirSync(dir)) {
+    for (const name of snapshot ? snapshot.participants : read(dir)) {
       if (!name.startsWith(PARTICIPANT)) continue;
       const suffix = name.slice(PARTICIPANT.length);
       const pid = Number(suffix);
@@ -2512,9 +2518,9 @@ export function claimSharedSessionOwner(dir, access = {}, root = shadowRootForDi
   writeShadowOwner(dir, access, root);
 }
 
-function sessionDirLive(dir, alive = processAlive, index) {
+function sessionDirLive(dir, alive = processAlive, index, read) {
   const owner = ownerPid(dir);
-  if (participantLive(dir, alive, index)) return true;
+  if (participantLive(dir, alive, index, read)) return true;
   if (owner === null) return true;
   if (!(owner > 0)) return false;
   try {
@@ -4906,8 +4912,12 @@ function scanShadowEntries(dir, alive, {
       continue;
     }
     if (!entry.isDirectory()) continue;
-    const live = alive && sessionDirLive(path, alive);
-    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, pendingDirs })) {
+    // Share the native discovery listing only. Reclamation independently
+    // snapshots the directory and probes participants again under the claim.
+    let listing;
+    const read = dir => listing ??= readdir(dir);
+    const live = alive && sessionDirLive(path, alive, undefined, readdir === readdirSync ? read : undefined);
+    for (const file of listPluginShadows(path, { readdir: read, stat, onError, includeSessionKey, pendingDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
       file.legacy = false;
@@ -5130,11 +5140,13 @@ function rotationIndex(unlink) {
   const dirs = new Map();
   function generation(dir) {
     const stat = lstatSync(dir, { bigint: true });
-    if (!stat.isDirectory() || !accessIdentity(stat)) throw Error("invalid rotation directory");
-    return stat;
+    const identity = accessIdentity(stat);
+    if (!stat.isDirectory() || !identity) throw Error("invalid rotation directory");
+    const { ctimeNs, mtimeNs, nlink, size } = stat;
+    return { identity, ctimeNs, mtimeNs, nlink, size, participantEpoch: rotationScope.participantEpoch };
   }
   function unchanged(a, b) {
-    return accessIdentity(a) === accessIdentity(b) && a.ctimeNs === b.ctimeNs &&
+    return a.identity === b.identity && a.participantEpoch === b.participantEpoch && a.ctimeNs === b.ctimeNs &&
       a.mtimeNs === b.mtimeNs && a.nlink === b.nlink && a.size === b.size;
   }
   function index(dir) {
@@ -5167,6 +5179,29 @@ function rotationIndex(unlink) {
     dirs.delete(dir);
     return false;
   };
+  // On POSIX, holding an fd across unlink(path) makes the unlinked inode's ctimeNs an independent witness that catches
+  // even uncoordinated peer writes that advance timestamps after unlink 1. On Windows, an open handle blocks synchronous
+  // deletion in Node fs, so we sample the parent at syscall return. O(1) scans (<= 4) rely on matches() after unlink 1,
+  // strict self-marker checks and withShadowRoot/registerShadowParticipant serialization (cross-process ESHADOWBUSY, in-process participantEpoch).
+  function unlinkObserved(path, dir) {
+    let fd;
+    if (process.platform !== "win32") {
+      try { fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
+      catch { /* Without a descriptor, discard the proof after unlink. */ }
+    }
+    try {
+      unlink(path);
+      dirs.delete(dir);
+      try {
+        if (process.platform === "win32") return statSync(dir, { bigint: true });
+        if (fd === undefined) return;
+        const { nlink, ctimeNs } = fstatSync(fd, { bigint: true });
+        if (nlink === 0n) return { ctimeNs, mtimeNs: ctimeNs };
+      } catch { /* Rebuild the index before the next deletion. */ }
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
   index.unlink = path => {
     const dir = dirname(path);
     const entry = dirs.get(dir);
@@ -5181,23 +5216,38 @@ function rotationIndex(unlink) {
       return unlink(path);
     }
     const counted = stat.nlink === BigInt(names.size + 2);
+    const guarded = unlink === directUnlink && (rotationScope.guard.owned || rotationScope.reclaimClaim);
+    const observe = guarded && !counted && rotationScope.reclaimClaim;
     // A busy sidecar leaves the proof intact. The next lookup still checks
     // the original generation before reusing any participant decisions.
-    unlink(path);
-    dirs.delete(dir);
+    let removed;
+    if (observe) {
+      removed = unlinkObserved(path, dir);
+      if (!removed) return;
+    } else {
+      unlink(path);
+      dirs.delete(dir);
+    }
     try {
       const next = generation(dir);
-      if (accessIdentity(next) !== accessIdentity(stat)) return;
+      if (next.identity !== stat.identity || next.participantEpoch !== stat.participantEpoch) return;
       names.delete(name);
-      const guarded = unlink === directUnlink && (rotationScope.guard.owned || rotationScope.reclaimClaim);
       if (guarded) {
         verifyRotationScope();
         if (next.nlink !== stat.nlink - (counted ? 1n : 0n) ||
             next.size > stat.size || next.mtimeNs < stat.mtimeNs || next.ctimeNs < stat.ctimeNs) return;
       }
-      // Without an entry count, even a native unlink can mask a concurrent
-      // registration in its timestamp change. Compare names, not PIDs.
-      if ((!guarded || !counted) && !matches(dir, names, next)) return;
+      // When nlink doesn't count files, the first unlink can mask a peer
+      // joining since selection, even if both changes share a timestamp.
+      // Confirm the remaining names before reusing this snapshot for the
+      // batch. The claim serializes registrations during subsequent unlinks.
+      if (observe) {
+        if (next.mtimeNs > removed.mtimeNs || next.ctimeNs > removed.ctimeNs) return;
+        if (!entry.confirmedUnlink && !matches(dir, names, next)) return;
+        entry.confirmedUnlink = true;
+        if (!pathDefinitelyAbsent(join(dir, PARTICIPANT + process.pid), { strict: true }) ||
+            !unchanged(next, generation(dir))) return;
+      } else if ((!guarded || !counted) && !matches(dir, names, next)) return;
       entry.stat = next;
       dirs.set(dir, entry);
     } catch { /* Refresh before considering the next candidate. */ }

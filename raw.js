@@ -1074,7 +1074,10 @@ function captureToolResultLocked({
       if (pathDefinitelyAbsent(file)) {
         return { ok: false, reason: "missing-file", toolCallId, retryable: true };
       }
-      if (!isShadowRootOwned() && pathDefinitelyAbsent(metaPath)) {
+      // EEXIST means another writer published the body, even if we own
+      // the rotation lock. A first miss is a publication race. Do not let
+      // Windows ACL recovery classify it as loss of the whole pair.
+      if (pathDefinitelyAbsent(metaPath)) {
         return { ok: false, reason: "missing-meta", toolCallId, retryable: true };
       }
       const existing = readProtectedExisting();

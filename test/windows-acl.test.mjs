@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Spine from "../index.js";
-import { contentHash, rawName, readRawToolResult } from "../raw.js";
+import { captureOwnedToolResult, contentHash, rawName, readRawToolResult } from "../raw.js";
 import {
   directoryIdentity, ensureShadowDir, isWindowsAmsiCrash, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
   tightenShadow, verifyWindowsSddlDacl, win32Tool, writeShadowFile,
@@ -467,6 +467,48 @@ test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE v
   };
   assert.throws(() => ensureShadowDir(badDir, f.access), (err) => err.code === "ESHADOWACCESS");
   assert.equal(shadowAccessFused(), true);
+});
+
+for (const race of [false, true]) test(`#80 Windows raw publication loses EEXIST before metadata, concurrent arrival=${race}`, t => {
+  const { dir: root, access } = fixture(t);
+  const dir = join(root, "session"), toolCallId = "contended", text = "first writer";
+  const file = join(dir, rawName(toolCallId)), meta = file + ".meta.json";
+  const publish = () => writeFileSync(meta, JSON.stringify({
+    toolCallId, bytes: Buffer.byteLength(text), sha256: contentHash(text),
+  }), { flag: "wx", mode: 0o600 });
+  const capture = () => captureOwnedToolResult({ root, dir, access, toolCallId, text });
+  const link = fs.linkSync, stat = fs.lstatSync;
+  let contended = false, landed = false;
+  const onLink = t.mock.method(fs, "linkSync", (src, dst) => {
+    if (dst === file && !contended) {
+      writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+      contended = true;
+    }
+    return link(src, dst);
+  });
+  const onStat = t.mock.method(fs, "lstatSync", (path, ...args) => {
+    try { return stat(path, ...args); }
+    catch (error) {
+      if (race && contended && path === meta && error.code === "ENOENT" && !landed) {
+        publish();
+        landed = true;
+      }
+      throw error;
+    }
+  });
+  syncBuiltinESMExports();
+  let result;
+  try { result = capture(); }
+  finally { onLink.mock.restore(); onStat.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(contended, true);
+  assert.equal(landed, race);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missing-meta");
+  assert.equal(result.retryable, true);
+  assert.equal(readFileSync(file, "utf8"), text);
+  assert.equal(shadowAccessFused(), false);
+  if (!race) publish();
+  assert.equal(capture().ok, true);
 });
 
 for (const vanish of [2, 3]) test("#204 missing raw before Windows ACL lookup " + vanish + " leaves access enabled", t => {
