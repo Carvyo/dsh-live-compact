@@ -42,9 +42,54 @@ function snapshotArray(input, max) {
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
 const MIN_URGENT_RELIEF = 256;
+const MIN_URGENT_TEXT = 32; // Leave room for a short factual handoff in each entry.
+const CATALOG_LIMIT = 800;
+const PROBE_ID = "00000000-0000-0000-0000-000000000000";
 
 const minimumSaving = (tokens) => Math.max(256, Math.ceil(tokens * 0.01));
 const routeKeyOf = (provider, model) => JSON.stringify([provider, model]);
+
+function receiptPrice(meter, callId, result) {
+  return meter.estimateMessage({
+    role: "tool", source: { kind: "tool", callId }, toolCallId: callId,
+    content: [{ type: "text", text: JSON.stringify(result) }], isError: false,
+  });
+}
+
+// A full range pays for both the serialized tool arguments and the checkpoint.
+// Price a standalone call per range so a smaller selection still has a budget.
+// Use the inline catalog cap for large ranges. Do not scan their transcripts
+// twice or open an old summary archive just to offer a fold.
+function urgentTextBudget(controller, session, range, programOnly) {
+  const { first, last, tokens } = range;
+  const meter = controller.engine.ctx.tokenMeter;
+  const change = { start_id: first.id, ...(first !== last && { end_id: last.id }), text: "" };
+  const args = JSON.stringify({ action: "fold", changes: [change] });
+  const call = meter.estimateMessage({ role: "assistant", content: [{
+    type: "tool-call", id: PROBE_ID, name: programOnly ? "run_code" : "live_compact_context",
+    arguments: programOnly ? JSON.stringify({ code: `await tools.live_compact_context(${args})` }) : args,
+  }] });
+  const target = "fold:" + PROBE_ID;
+  const receipt = receiptPrice(meter, PROBE_ID, { folded: [target] });
+  const frame = text => meter.estimateMessage(foldCheckpoint(controller.pairing, PROBE_ID, "", text));
+  let card = frame("<penro_directory>\n\n</penro_directory>") + CATALOG_LIMIT;
+  const room = tokens - minimumSaving(tokens) - call - receipt;
+  if (room < card + MIN_URGENT_RELIEF) {
+    // Small work must pay for its actual directory (#248). A prior summary
+    // may need disk access, so use the compact catalog link available at commit.
+    card = frame(first.kind === "work" ? directory(session, range.groups, target, controller.estimate).text :
+      compactDirectory(target));
+  }
+  // One checkpoint copy plus ordinary JSON escaping in one or two layers.
+  // Guidance only. The tool must never truncate the model's handoff.
+  const copies = programOnly ? 4 : 2;
+  const budget = Math.min(8000, Math.floor((room - card) / (1 + copies)));
+  return { budget, call, copies };
+}
+
+function compactDirectory(target, links = []) {
+  return ["<penro_directory>", ...links, `- Archived spans → ${target}:catalog`, "</penro_directory>"].join("\n");
+}
 
 function foldCheckpoint(pairing, compactionId, text, directory) {
   if (text === null) return pairing.createUserMessage({
@@ -387,6 +432,44 @@ export class PenroSessionController {
   sealedOuterIds = new Set();
   get foldCallCount() { return this.state.foldCallCount ?? 0; }
   get stageFoldCount() { return this.state.stageFoldCount ?? 0; }
+  // A direct fold returns after the replacements but before its tool result
+  // enters the session. Only publish a signed delta for the exact visible pair.
+  get lastFoldExchange() {
+    const p = this.foldReceipt, session = this.session?.deref();
+    if (!p || !session || this.session !== p.attachment || this.routeKey !== p.routeKey ||
+        session.surface.contentGeneration !== p.generation) return;
+    try {
+      // A prepared request can precede its logged header. Check only later
+      // events, including switches back between two polls of a cached receipt.
+      for (; p.nextSeq < session.seq; p.nextSeq++) {
+        const e = session.eventAt(p.nextSeq);
+        if (e.type !== "request/header" && e.type !== "request/context") continue;
+        const route = e.type === "request/header" ? e.data.header?.config : e.data;
+        if (routeKeyOf(route?.provider, route?.model) !== p.routeKey) {
+          this.foldReceipt = undefined;
+          return;
+        }
+      }
+      if (p.verified) return p.verified;
+      const nodes = session.surface.nodes;
+      const i = nodes.indexOf(p.seq);
+      if (i < 0 || i + 1 >= nodes.length) return;
+      const event = session.eventAt(nodes[i + 1]);
+      const result = event?.data?.message;
+      if (event?.type !== "tool/result" || result?.isError !== false || result.toolCallId !== p.outerId ||
+          result.content?.length !== 1 || result.content[0]?.type !== "text" || result.content[0].text !== p.text) return;
+      const prices = this.measure(session, this).nodes;
+      if (prices[i]?.seq !== p.seq || prices[i + 1]?.seq !== event.seq ||
+          ![p.replacementTokens, prices[i].tokens, prices[i + 1].tokens].every(Number.isSafeInteger) ||
+          prices[i].tokens <= 0 || prices[i + 1].tokens <= 0) return;
+      const exchangeTokens = prices[i].tokens + prices[i + 1].tokens;
+      const netTokens = p.replacementTokens - exchangeTokens;
+      if (Number.isSafeInteger(exchangeTokens) && exchangeTokens > 0 && Number.isSafeInteger(netTokens)) {
+        p.verified = { replacementTokens: p.replacementTokens, exchangeTokens, netTokens };
+        return p.verified;
+      }
+    } catch { /* Unavailable projections must not break status or fabricate savings. */ }
+  }
   steps = 0;
   detachedSteps = 0;
   observedAssistants = new Set();
@@ -439,6 +522,7 @@ export class PenroSessionController {
     const { provider, model, window, usableWindow, regime, cost, explicitRates } =
       penroContext(this.engine, agent, this.state, options, settings);
     const routeKey = routeKeyOf(provider, model);
+    if (this.routeKey !== routeKey) this.foldReceipt = undefined;
     if (this.contextWindow !== window || this.policy?.cfg.usableWindow !== usableWindow) this.revokeGrant();
     this.contextWindow = window;
     this.rates = resolvePriceRates(model, explicitRates, cost, { regime });
@@ -745,7 +829,7 @@ export class PenroSessionController {
     return ranges.some(this.rangeCosts().profitable);
   }
   rangeCosts() {
-    const id = "00000000-0000-0000-0000-000000000000";
+    const id = PROBE_ID;
     const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
     const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
     const profitable = range => range.tokens - minimum >= minimumSaving(range.tokens);
@@ -1033,13 +1117,32 @@ export class PenroSessionController {
     if (!eligible.length) return;
     if (retry && (eligible.length !== prior.spans.size ||
         eligible.some((g) => prior.spans.get(g.id) !== g.seqs.join(",")))) return;
-    const foldable = foldRanges(groups, g => allowed.has(g.id)).filter(profitable);
+    let foldable = foldRanges(groups, g => allowed.has(g.id)).filter(profitable);
     if (!foldable.length) return;
     const bypass = minimumRelief > 0 && (decision.urgent || (retry && prior.bypass));
     const maxChanges = retry ? prior.maxChanges :
       decision.urgent || decision.cliff ? MAX_FOLD_CHANGES : MAX_ECON_FOLD_CHANGES;
     const programOnly = ptcOnly(this.engine, agent, options.tools);
     if (bypass && programOnly) return;
+    const urgentBudget = this.policy.settings.preset !== "paper-v1" &&
+      (decision.urgent || (retry && prior.urgentBudget));
+    if (urgentBudget) {
+      const priced = [];
+      let output = Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : Infinity;
+      for (const range of foldable) {
+        if (range.tokens - minimum - minimumSaving(range.tokens) < MIN_URGENT_TEXT * 3) continue;
+        const { budget, call, copies } = urgentTextBudget(this, session, range, programOnly);
+        if (budget < MIN_URGENT_TEXT) continue;
+        if (output - call < MIN_URGENT_TEXT * copies * (priced.length + 1)) break;
+        output -= call;
+        priced.push({ ...range, budget, copies });
+        if (priced.length === maxChanges) break;
+      }
+      if (!priced.length) return;
+      for (const range of priced)
+        range.budget = Math.min(range.budget, Math.floor(output / (priced.length * range.copies)));
+      foldable = priced;
+    }
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
     const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
     const render = (shown) => {
@@ -1047,6 +1150,7 @@ export class PenroSessionController {
       const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
       const guidance = [
         decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
+        urgentBudget && "Aim below each full-range text budget. Use less for a subset. Skip if essential facts cannot fit.",
         bypass && `Save at least ${MIN_URGENT_RELIEF} net tokens after the fold call and result.`,
         decision.foldOnlyAuthorized && (shown.some(({ first, last }) => first.kind === "summary" && first !== last)
           ? "Merge adjacent summaries within a listed xA..xB range into one current-state summary."
@@ -1067,10 +1171,11 @@ export class PenroSessionController {
           "Keep numeric parameters, dimensions, coordinates, units and constraints verbatim.",
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, verbatim task codebooks/schemas/mappings, decisions, evidence, failures and next actions; never fabricate missing definitions.",
       ].filter(Boolean).join("\n");
-      const entries = shown.map(({ first, last, tokens }) => {
+      const entries = shown.map(({ first, last, tokens, budget }) => {
         const ids = first === last ? first.id : first.id + ".." + last.id;
         const title = rangeTitle(first);
-        return ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
+        return ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") +
+          (budget ? ", text budget " + budget + " tokens" : "") + ")";
       });
       return "<live_compact_notice>Completed ranges: " + entries.join(", ") + ".\n" + guidance + "</live_compact_notice>";
     };
@@ -1112,6 +1217,7 @@ export class PenroSessionController {
       retry,
       maxChanges,
       bypass,
+      urgentBudget,
       minimumRelief,
       step: this.steps,
       end: session.seq,
@@ -1138,6 +1244,7 @@ export class PenroSessionController {
     // solitary search can separately earn searchId and a scoped retry.
     if (action === "find" && this.invitation) this.invitation.searchAttempted = true;
     if (action === "fold" || action === "replace") {
+      this.foldReceipt = undefined;
       this.l3SinceAttach.submissions++;
       // A later fold in the same search program is not a standalone
       // submission. Its rejection must not forgive the search.
@@ -1371,20 +1478,22 @@ function directory(session, groups, target, estimate) {
   }
   flush();
   if (detached.size) prior.push(`- ${detached.size} source-session archive references omitted`);
-  const entries = [...prior, ...references, ...spans];
+  const links = [...prior, ...references];
+  const entries = [...links, ...spans];
   const catalog = entries.join("\n");
   let inline = catalog;
-  if (estimate(catalog) > 800) {
+  if (estimate(catalog) > CATALOG_LIMIT) {
     const pointer = `- ${entries.length} archived spans → ${target}:catalog`;
     const prefix = [];
     for (const entry of entries) {
-      if (estimate([...prefix, entry, pointer].join("\n")) > 800) break;
+      if (estimate([...prefix, entry, pointer].join("\n")) > CATALOG_LIMIT) break;
       prefix.push(entry);
     }
     inline = [...prefix, pointer].join("\n");
   }
   return {
     transcript: lines.join("\n"),
+    links,
     metadata: { messages, catalog },
     text: "<penro_directory>\n" + inline + "\n</penro_directory>",
   };
@@ -1547,14 +1656,15 @@ async function commit(controller, groups, changes, exec, outer) {
   const deleted = plans.filter((plan) => plan.text === null);
   if (primary && deleted.length) {
     const links = deleted.map((plan) => `- Reconciled deleted span → ${plan.target}:catalog`);
+    primary.dir.links.unshift(...links);
     const entries = [...links, ...primary.dir.metadata.catalog.split("\n").filter(Boolean)];
     primary.dir.metadata.catalog = entries.join("\n");
     let inline = primary.dir.metadata.catalog;
-    if (estimate(inline) > 800) {
+    if (estimate(inline) > CATALOG_LIMIT) {
       const pointer = `- ${entries.length} archived spans → ${primary.target}:catalog`;
       const prefix = [];
       for (const entry of entries) {
-        if (estimate([...prefix, entry, pointer].join("\n")) > 800) break;
+        if (estimate([...prefix, entry, pointer].join("\n")) > CATALOG_LIMIT) break;
         prefix.push(entry);
       }
       inline = [...prefix, pointer].join("\n");
@@ -1565,6 +1675,29 @@ async function commit(controller, groups, changes, exec, outer) {
   }
   const transferred = controller.policy.settings.preset !== "paper-v1" && primary?.onlySummaries &&
     deleted.length && deleted.every((plan) => plan.onlySummaries) ? [primary, ...deleted] : [];
+  const result = { folded: plans.map(p => p.target) };
+  const callTokens = groups.at(-1).tokens || estimate(JSON.stringify({ action: "fold", changes }));
+  const receiptTokens = receiptPrice(engine.ctx.tokenMeter, outer.outerId, result);
+  if (!Number.isSafeInteger(receiptTokens) || receiptTokens < 1) throw Error("Invalid fold receipt price");
+  const exchangeTokens = callTokens + receiptTokens;
+  if (grant.urgentBudget && !grant.bypass) {
+    // The call is already in context. A rejection leaves it there and can
+    // cost another exchange. Keep all model text and the full archived
+    // catalog, shortening only the inline navigation when relief is at risk.
+    let net = plans.reduce((n, { observation: o }) => n + o.removedTokens - o.summaryTokens, -exchangeTokens);
+    for (const plan of plans) {
+      const o = plan.observation;
+      if (plan.text === null || plan.override || (net >= MIN_URGENT_RELIEF &&
+          (transferred.includes(plan) || o.removedTokens - o.summaryTokens >= minimumSaving(o.removedTokens)))) continue;
+      const message = foldCheckpoint(pairing, plan.compactionId, plan.text.trim(), compactDirectory(plan.target, plan.dir.links));
+      const price = engine.ctx.tokenMeter.estimateMessage(message);
+      if (price < o.summaryTokens) {
+        net += o.summaryTokens - price;
+        o.summaryTokens = price;
+        plan.message = message;
+      }
+    }
+  }
   const rejectsSaving = (selected) => {
     const removed = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
     return selected.reduce((sum, plan) => sum + plan.saving, 0) < minimumSaving(removed);
@@ -1591,16 +1724,6 @@ async function commit(controller, groups, changes, exec, outer) {
     throw Error(boundaryError);
   }
   const saved = plans.reduce((sum, plan) => sum + plan.saving, 0);
-  const result = { folded: plans.map(p => p.target) };
-  // Direct calls render exactly this JSON. Include the full assistant
-  // message and the framed result in the exchange price.
-  const callTokens = groups.at(-1).tokens || estimate(JSON.stringify({ action: "fold", changes }));
-  const receiptTokens = engine.ctx.tokenMeter.estimateMessage({
-    role: "tool", source: { kind: "tool", callId: outer.outerId }, toolCallId: outer.outerId,
-    content: [{ type: "text", text: JSON.stringify(result) }], isError: false,
-  });
-  if (!Number.isSafeInteger(receiptTokens) || receiptTokens < 1) throw Error("Invalid fold receipt price");
-  const exchangeTokens = callTokens + receiptTokens;
   if (grant.bypass && (!Number.isSafeInteger(saved - exchangeTokens) || saved - exchangeTokens < MIN_URGENT_RELIEF)) {
     grant.retryStep = outer.seq;
     throw Error("Insufficient net saving after fold exchange");
@@ -1665,6 +1788,15 @@ async function commit(controller, groups, changes, exec, outer) {
     try {
       const afterMeasured = controller.measure(session, grant).totalTokens;
       controller.rebaseSurface(afterMeasured - beforeMeasured, session);
+      const direct = groups.at(-1).messages[0];
+      if (!outer.nested && calls(direct)[0].name === "live_compact_context" &&
+          grant.provider && grant.model && direct.source?.provider === grant.provider && direct.source.model === grant.model) {
+        controller.foldReceipt = {
+          attachment, seq: outer.seq, outerId: outer.outerId, text: JSON.stringify(result),
+          generation: session.surface.contentGeneration, routeKey: routeKeyOf(grant.provider, grant.model), nextSeq: grant.end,
+          replacementTokens: beforeMeasured - afterMeasured,
+        };
+      }
     } catch {
       controller.onSurfaceChanged();
       engine.ctx.logger?.warn?.("Live Compact could not measure the fold");

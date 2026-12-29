@@ -98,6 +98,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
   };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
+  const lastFoldExchange = dock && controller.session?.deref() === session && controller.lastFoldExchange;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
   const { penroPreset: defaultPreset, showStatusPill, firstStepPrefix } = hybridSettings(engine.liveConfig);
   return {
@@ -110,6 +111,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
       showStatusPill,
       ...dockStatistics(state, session, sessionTotals, firstStepPrefix),
       sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
+      ...(lastFoldExchange && { lastFoldExchange }),
       ...(state.statsPrefix.afterCompact && firstStepPrefix &&
         { afterCompact: state.statsPrefix.afterCompact }),
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,

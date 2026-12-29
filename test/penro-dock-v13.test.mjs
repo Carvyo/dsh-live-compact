@@ -552,6 +552,35 @@ test("Chinese dock labels keep the reading inline and send the original preset i
   client.unmount();
 });
 
+test("the latest direct L3 exchange is separate from cumulative replacement savings", async () => {
+  for (const language of ["zh", "en"]) {
+    const client = clientHarness({ language, width: 310 });
+    const reading = (i, lastFoldExchange) => client.respond(i, snapshot("session-a", { lastFoldExchange }));
+    client.render(liveProps());
+    const loss = { replacementTokens: 1326, exchangeTokens: 3536, netTokens: -2210 };
+    reading(0, loss);
+    await client.flush();
+    const panel = await openPanel(client);
+    const rows = all(panel, n => n.type === "tr").map(textOf);
+    assert.match(rows[3], /16K$/);
+    assert.match(rows[4], language === "zh" ? /最近一次 L3净增 2210替换省下 1326 · 调用和回执 3536/ :
+      /Last L3 foldNet increase 2210Replacement saved 1326 · Call and receipt 3536/);
+    for (const [i, netTokens] of [3895, 0].entries()) {
+      client.tick();
+      reading(i + 1, { replacementTokens: netTokens + 391, exchangeTokens: 391, netTokens });
+      await client.flush();
+      assert.ok(textOf(client.tree()).includes((language === "zh" ? "净省 " : "Net saved ") + netTokens));
+    }
+    for (const [i, invalid] of [undefined, { ...loss, netTokens: 42 }, { ...loss, exchangeTokens: null }].entries()) {
+      client.tick();
+      reading(i + 3, invalid);
+      await client.flush();
+      assert.doesNotMatch(textOf(client.tree()), /最近一次 L3|Last L3 fold/);
+    }
+    client.unmount();
+  }
+});
+
 test("missing usage does not imply a zero hit rate or a full window", async () => {
   const client = clientHarness();
   client.render(liveProps());

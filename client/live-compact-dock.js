@@ -68,6 +68,8 @@ function registerLiveCompactPill(ctx, require, scope) {
     usableWindow: "可用窗口", billingRegime: "计费类型", foldCalls: "折叠调用次数",
     local: "本地", flat: "包月", known_cloud: "按量计费", unlisted_cloud: "未列价云模型",
     breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
+    foldBasis: "L3 累计节省只计算替换前后的差额。", lastFold: "最近一次 L3",
+    foldSaved: "替换省下", foldAdded: "替换增加", exchange: "调用和回执", netSaved: "净省", netGrowth: "净增",
     afterCompact: "最近压缩后首步", nextWaiting: "等待回复", nextUnknown: "未上报",
     nextHint: "最近一次原生压缩后首个完成请求的缓存读取和输入，不含摘要请求或本地小切。",
     preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
@@ -129,6 +131,8 @@ function registerLiveCompactPill(ctx, require, scope) {
     usableWindow: "Usable window", billingRegime: "Billing", foldCalls: "Fold calls",
     local: "Local", flat: "Flat rate", known_cloud: "Metered", unlisted_cloud: "Unlisted cloud",
     breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
+    foldBasis: "L3 totals count only the savings from replacements.", lastFold: "Last L3 fold",
+    foldSaved: "Replacement saved", foldAdded: "Replacement added", exchange: "Call and receipt", netSaved: "Net saved", netGrowth: "Net increase",
     afterCompact: "First step after compaction", nextWaiting: "Pending", nextUnknown: "Not reported",
     nextHint: "Cache reads and input for the first completed request after the last native compaction. Excludes the summary request and local cuts.",
     preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
@@ -746,6 +750,10 @@ function registerLiveCompactPill(ctx, require, scope) {
       ["folds", data.folds, "var(--dsw-alias-state-done-primary, var(--dsw-alias-label-secondary))"],
       ["native", data.nativeCompactions, "var(--dsw-alias-state-warn-primary)"],
     ];
+    const fold = data.lastFoldExchange;
+    const verifiedFold = data.folds > 0 && !data.readOnly && fold &&
+      [fold.replacementTokens, fold.exchangeTokens, fold.netTokens].every(Number.isSafeInteger) &&
+      fold.exchangeTokens > 0 && fold.replacementTokens - fold.exchangeTokens === fold.netTokens;
     const total = layersByCount.every(([, n]) => Number.isSafeInteger(n) && n >= 0)
       ? layersByCount.reduce((sum, [, n]) => sum + n, 0) : null;
     const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id) + instance;
@@ -806,11 +814,18 @@ function registerLiveCompactPill(ctx, require, scope) {
       h("table", { className: "lc-counts" },
         h("thead", null, h("tr", null, ["layer", "times", "saved"].map((key) =>
           h("th", { key, scope: "col" }, t(key))))),
-        h("tbody", null, layersByCount.map(([key, n, color], index) =>
+        h("tbody", null, layersByCount.flatMap(([key, n, color], index) => [
           h("tr", { key },
             h("th", { scope: "row" }, h("span", { className: "lc-dot", style: { backgroundColor: color } }),
               key === "native" ? null : "L" + (index + 1) + " ", t(key)),
-            h("td", null, count(n)), h("td", null, key === "native" ? "—" : tokenValue(data.savedByLayer?.[key]))))))),
+            h("td", null, count(n)), h("td", { title: key === "folds" ? t("foldBasis") : undefined },
+              key === "native" ? "—" : tokenValue(data.savedByLayer?.[key]))),
+          key === "folds" && verifiedFold ? h("tr", { key: "lastFold" },
+            h("td", { colSpan: 3, style: { textAlign: "start", padding: "0 0 6px" } },
+              row(t("lastFold"), t(fold.netTokens < 0 ? "netGrowth" : "netSaved") + " " + count(Math.abs(fold.netTokens))),
+              h("div", { className: "lc-muted" }, t(fold.replacementTokens < 0 ? "foldAdded" : "foldSaved"), " ",
+                count(Math.abs(fold.replacementTokens)), " · ", t("exchange"), " ", count(fold.exchangeTokens)))) : null,
+        ])))),
     data.readOnly ? h("div", { className: "lc-section lc-muted" }, t(data.partial ? "longHistory" : "viewOnly")) :
     h("div", { className: "lc-section" },
       restrictChild ? h("span", { className: "lc-muted" }, t("childViewOnly")) :

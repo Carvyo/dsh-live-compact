@@ -407,6 +407,143 @@ test("a committed fold bars ordinary offers for exactly eight steps, including a
   assert.deepEqual([c.postFoldUntil, c.exchangeTokens, c.ignoreStreak], [0, 0, 0]);
 });
 
+async function submitUrgent(x, textFor, options = urgent, source = x.agent.options) {
+  const count = () => x.meter.measure(x.session).totalTokens;
+  const before = count();
+  const notice = x.notice(options).messages.at(-1).content[0].text;
+  const c = x.controller();
+  assert.equal(c.grant.bypass, false);
+  const budgets = [...notice.matchAll(/(r\d+) \(\d+ tokens, .*?text budget (\d+) tokens\)/g)];
+  assert.equal(budgets.length, c.grant.allowed.size);
+  assert.ok(budgets.length > 0);
+  const changes = budgets.map(([, start_id, n]) => ({ start_id, text: textFor(Number(n)) }));
+  const args = { action: "fold", changes };
+  const pair = x.nextStep(), id = "direct";
+  const call = { type: "tool-call", id, name: "live_compact_context", arguments: JSON.stringify(args) };
+  x.append("step/start", pair);
+  const event = x.append("assistant/message", { ...pair, stream: [], message: createAssistantMessage({
+    source, content: [call],
+  }) }, { surfaceOp: "append" });
+  c.observe(event, x.session);
+  x.append("tool/call", { ...pair, callId: id, name: call.name, arguments: call.arguments });
+  const result = await x.context(args, { callId: id });
+  assert.equal(c.lastFoldExchange, undefined);
+  const finish = (text = JSON.stringify(result)) => {
+    const message = createToolResultMessage({ callId: id, isError: false, content: [{ type: "text", text }] });
+    x.append("tool/result", { ...pair, message }, { surfaceOp: "append" });
+    x.append("step/end", pair);
+    return before - count();
+  };
+  return { c, changes, result, finish, before };
+}
+
+for (const mode of ["budget", "over", "loss"]) test("urgent text budget and confirmed direct exchange: " + mode, async t => {
+  const x = await setup(t, { auto: true, thresholdRatio: 0.8, headroomTokens: 65536, localCut: false });
+  const body = "evidence record\n";
+  x.begin("test");
+  const link = "[shadow:ingress:earlier]";
+  x.round("work", body.repeat(1200) + (mode === "loss" ? link : ""));
+  x.end();
+  x.begin("Current active instructions\n".repeat(8470));
+  // Zero reserve puts the 0.2/0.3 message budget and 0.4 window on the same 65,536 line.
+  const { c, changes, result, finish, before } = await submitUrgent(x, budget => {
+    assert.ok(budget > 256 && budget < 2200);
+    return body.repeat(mode === "budget" ? Math.floor(budget / 4) : mode === "over" ? 560 : 820);
+  }, { contextWindow: 131072, maxTokens: 0 });
+  const netTokens = finish();
+  const dock = await controlStatus(x.engine, x.agent, c, { dock: true });
+  assert.deepEqual(dock.lastFoldExchange, {
+    replacementTokens: dock.savedByLayer.folds, exchangeTokens: c.exchangeTokens, netTokens,
+  });
+  assert.equal(c.foldCallCount, 1);
+  assert.equal(c.turnFoldRejections, 0);
+  const checkpoint = x.session.snapshotEvents().find(e => e.data.source?.kind === "spine-fold").data;
+  const text = checkpoint.content.map(b => b.text).join("\n");
+  assert.ok(text.includes(changes[0].text.trim()));
+  if (mode === "budget") {
+    assert.ok(netTokens >= 256);
+    assert.ok(before - netTokens < c.policy.cfg.usableWindow);
+  } else {
+    assert.ok(text.includes(result.folded[0] + ":catalog"));
+    if (mode === "loss") assert.ok(text.includes(link));
+    const catalog = await x.context({ action: "read", target: result.folded[0] + ":catalog" });
+    assert.ok(catalog.lines.some(line => line.text.includes(result.folded[0] + "#L")));
+    const source = await x.context({ action: "read", target: result.folded[0], query: "evidence record" });
+    assert.ok(source.lines.length > 0);
+    assert.ok(mode === "over" ? netTokens > 0 : netTokens < 0);
+  }
+  c.detach(x.session);
+  assert.equal(c.lastFoldExchange, undefined);
+});
+
+for (const mode of ["late assistant", "late header", "same route", "prepared route", "cached header", "cached context"])
+  test("direct fold receipt stays on its grant route: " + mode, async t => {
+    const x = await fixture(t, 2);
+    const initial = x.agent.options, other = { ...initial, model: "gpt-5.4-alt" };
+    const switched = mode === "late assistant" || mode === "prepared route";
+    if (switched) x.notice(urgent);
+    const { c, result, finish } = await submitUrgent(x, () => "Completed", switched ? { ...urgent, ...other } : urgent,
+      mode === "prepared route" ? other : initial);
+    const header = config => x.append("request/header", { header: { config }, reason: "change" });
+    if (mode === "late header") c.observe(header(other), x.session);
+    if (mode === "same route") {
+      header({ ...initial, maxTokens: 512 });
+      x.append("request/context", { ...initial, ...urgent });
+    }
+    finish();
+    if (mode.startsWith("cached")) {
+      assert.ok(c.lastFoldExchange);
+      // Detached sessions may switch back between polls without emitting callbacks.
+      if (mode === "cached header") { header(other); header(initial); }
+      else x.append("request/context", { ...initial, provider: "alternate" });
+    }
+    const dock = await controlStatus(x.engine, x.agent, c, { dock: true });
+    assert.equal(!!dock.lastFoldExchange, mode === "same route" || mode === "prepared route");
+    assert.equal(result.folded.length, 2);
+    assert.equal(dock.folds, result.folded.length);
+    assert.equal(c.turnFoldRejections, 0);
+  });
+
+test("urgent text budgets share a prepared output cap and do not enlarge a retry", async t => {
+  const x = await fixture(t, 3);
+  const opts = { ...urgent, maxTokens: 300 };
+  const notice = x.notice(opts).messages[0].content[0].text;
+  const shown = [...notice.matchAll(/text budget (\d+) tokens/g)].map(m => Number(m[1]));
+  const c = x.controller(), ids = [...c.grant.allowed];
+  assert.equal(ids.length, 3);
+  assert.equal(shown.length, ids.length);
+  const args = { action: "fold", changes: ids.map((start_id, i) =>
+    ({ start_id, text: '"'.repeat(shown[i] * 4) })) };
+  const price = x.meter.estimateMessage({ role: "assistant", content: [{
+    type: "tool-call", id: "direct", name: "live_compact_context", arguments: JSON.stringify(args),
+  }] });
+  assert.ok(price <= opts.maxTokens);
+  const call = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [] }, call.exec), /Expected 1–8 changes/);
+  call.finish();
+  assert.equal(x.notice(opts).messages.length, 1);
+  assert.equal(c.grant.retry, true);
+  assert.deepEqual([...c.grant.allowed], ids);
+});
+
+test("#248 a marginal range cannot sink a useful urgent batch or claim a mismatched receipt", async t => {
+  const x = await setup(t, { localCut: false });
+  for (const n of [600, 89, 600]) {
+    x.begin("task");
+    x.round("work-" + x.session.seq, "evidence record\n".repeat(n));
+    x.end();
+  }
+  x.begin("continue");
+  const { c, result, finish } = await submitUrgent(x, n => "ok ".repeat(Math.floor(n)));
+  assert.equal(result.folded.length, 2);
+  assert.equal(c.turnFoldRejections, 0);
+  assert.ok(finish('{"folded":[]}') > 0);
+  assert.equal(c.lastFoldExchange, undefined);
+  const dock = await controlStatus(x.engine, x.agent, c, { dock: true });
+  assert.ok(!Object.hasOwn(dock, "lastFoldExchange"));
+  assert.equal(dock.folds, 2);
+});
+
 test("post-fold urgency prices only visible blocks and suppressed offers do not spend headroom", async t => {
   const x = await fixture(t, 2);
   await x.context({ action: "find", queries: ["record"] });
