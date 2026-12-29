@@ -464,6 +464,30 @@ test("popover shows all layers and performs preset, freeze and unfreeze actions"
   client.unmount();
 });
 
+test("dock shows L3 limits and observation counts only when reported by a live host", async () => {
+  const x = await readyClient({ language: "zh" });
+  const original = await openPanel(x);
+  assert.doesNotMatch(textOf(original), /L3 折叠状态/);
+  const sinceAttach = { requests: 9, evaluations: 7, notices: 5, submissions: 2, commits: 4 };
+  async function update(info, flags = {}) {
+    x.tick();
+    x.respond(x.requests.length - 1, snapshot("session-a", {
+      l3Activity: { enabled: true, turnPaused: false, cooldownSteps: 0, sinceAttach, ...info }, ...flags,
+    }));
+    await x.flush();
+    return textOf(x.tree());
+  }
+  const idle = await update({});
+  assert.match(idle, /L3 折叠状态未暂停/);
+  assert.match(idle, /请求 9.*评估 7.*提示 5.*提交调用 2.*写入条目 4/);
+  assert.match(await update({ turnPaused: true, cooldownSteps: 6 }), /本轮暂停.*6 步/);
+  assert.match(await update({ cooldownSteps: 1 }), /冷却中.*1 步/);
+  assert.match(await update({ enabled: false }), /设置已关闭/);
+  assert.match(await update({}, { frozen: true }), /会话已暂停/);
+  assert.match(await update({}, { enabled: false }), /会话已禁用/);
+  x.unmount();
+});
+
 test("opening or dismissing the freeze prompt never sends a mutation", async () => {
   const client = await readyClient();
   await openPanel(client);

@@ -75,6 +75,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     latestHint: "根据剩余空间、压缩成本和回读情况决定何时折叠。",
     "paper-v1Hint": "固定关键参数，供复现论文结果。",
     experimentalHint: "允许纠正和覆盖折叠结果，供测试。",
+    foldState: "L3 折叠状态", foldReady: "未暂停", foldOff: "设置已关闭", foldFrozen: "会话已暂停",
+    foldDisabled: "会话已禁用", turnPaused: "本轮暂停", cooling: "冷却中", limitSteps: "折叠被拒后还需等待", steps: "步", step: "步",
+    sinceAttach: "本次接管以来", requests: "请求", evaluations: "评估", notices: "提示",
+    submissions: "提交调用", commits: "写入条目",
     parameters: "高级设置", reuse: "复用间隔（步）", reread: "预计回读概率",
     scope: "缓存统计只包含上报缓存读取量的请求。节省量按层估算，原生压缩只统计次数。",
     enable: "启用本会话", disable: "禁用本会话动态压缩", disabled: "已禁用",
@@ -136,6 +140,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     latestHint: "Balances space, compression cost and rereads when deciding when to fold.",
     "paper-v1Hint": "Fixes key parameters to reproduce the paper’s results.",
     experimentalHint: "Enables corrections and overrides for testing.",
+    foldState: "L3 status", foldReady: "Not paused", foldOff: "Off in settings", foldFrozen: "Session paused",
+    foldDisabled: "Session disabled", turnPaused: "Paused this turn", cooling: "Cooling down",
+    limitSteps: "Rejection cooldown", steps: "steps", step: "step", sinceAttach: "Since tracking began",
+    requests: "Requests", evaluations: "Evaluations", notices: "Notices", submissions: "Fold calls", commits: "Entries",
     parameters: "Advanced settings", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
     scope: "Only requests with reported cache reads count toward cache metrics. Savings are estimates. Native compactions are counted only.",
     enable: "Enable for session", disable: "Disable dynamic compaction for this session", disabled: "disabled",
@@ -756,6 +764,10 @@ function registerLiveCompactPill(ctx, require, scope) {
     };
     const row = (label, value) => h("div", { className: "lc-row" },
       h("span", null, label), h("span", { className: "lc-value" }, value));
+    const activity = data.l3Activity;
+    const activityState = disabled ? "foldDisabled" : data.frozen ? "foldFrozen"
+      : !activity?.enabled ? "foldOff" : activity.turnPaused ? "turnPaused"
+      : activity.cooldownSteps > 0 ? "cooling" : "foldReady";
     const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
     const partial = data.partial && hostReading(usage);
     const waiting = inspect && !stored;
@@ -837,6 +849,13 @@ function registerLiveCompactPill(ctx, require, scope) {
             ["local", "flat", "known_cloud", "unlisted_cloud"].includes(data.billingRegime) &&
               row(t("billingRegime"), t(data.billingRegime)),
             finite(data.foldCallCount) && row(t("foldCalls"), data.foldCallCount),
+            activity && row(t("foldState"), t(activityState)),
+            activity?.cooldownSteps > 0 && row(t("limitSteps"), count(activity.cooldownSteps) + " " + t(activity.cooldownSteps === 1 ? "step" : "steps")),
+            activity?.sinceAttach && h("div", { className: "lc-muted", style: { marginBlock: 6 } },
+              h("div", null, t("sinceAttach")),
+              h("div", { style: { display: "flex", flexWrap: "wrap", gap: "0 10px" } },
+                ["requests", "evaluations", "notices", "submissions", "commits"].map(key =>
+                  h("span", { key }, t(key), " ", count(activity.sinceAttach[key]))))),
             row(t("reuse"), policy(data.tau)),
             row(t("reread"), finite(data.offload_q) && data.offload_q <= 1 ? policy(data.offload_q * 100) + "%" : "—"),
             h("div", { className: "lc-presets", role: "group", "aria-label": t("choose"), "aria-busy": busy },

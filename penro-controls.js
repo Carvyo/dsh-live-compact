@@ -99,7 +99,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
   };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
-  const { penroPreset: defaultPreset, showStatusPill, firstStepPrefix } = hybridSettings(engine.liveConfig);
+  const { penroPreset: defaultPreset, showStatusPill, firstStepPrefix, stageFold } = hybridSettings(engine.liveConfig);
   return {
     ...(dock && session.header?.origin === "subagent" && { subagent: true }),
     sessionId: state.key, preset: state.preset ?? defaultPreset,
@@ -117,6 +117,13 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
+    // Never infer live suppression or call counts from stored checkpoints.
+    ...(dock && controller.session?.deref() === session && { l3Activity: {
+      enabled: stageFold,
+      turnPaused: !!controller.foldPausedForTurn,
+      cooldownSteps: Math.max(0, (controller.foldCooldownUntilStep ?? 0) - controller.deadlineStep),
+      sinceAttach: { ...controller.l3SinceAttach },
+    } }),
     ...(!dock && { l3SinceAttach: { ...controller.l3SinceAttach } }),
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
     window: controller.contextWindow, usableWindow: controller.policy.cfg?.usableWindow,

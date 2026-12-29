@@ -301,6 +301,35 @@ test("per-session state resists sanitized ID collisions and failed writes", asyn
   assert.equal(a.frozen, true);
 });
 
+test("dock exposes live L3 limits and counters separately from historical savings", async t => {
+  const x = await setup(t);
+  x.begin();
+  const { request } = await dock(x);
+  const status = async () => (await request()).body;
+  x.notice();
+  const c = x.controller();
+  const first = await status();
+  assert.equal(first.l3Activity.enabled, true);
+  assert.equal(first.l3Activity.turnPaused, false);
+  assert.equal(first.l3Activity.cooldownSteps, 0);
+  assert.deepEqual(first.l3Activity.sinceAttach, c.l3SinceAttach);
+  assert.equal(first.l3SinceAttach, undefined);
+  c.foldPausedForTurn = true;
+  c.foldCooldownUntilStep = c.deadlineStep + 4;
+  c.detachedSteps++;
+  const paused = await status();
+  assert.equal(paused.l3Activity.turnPaused, true);
+  assert.equal(paused.l3Activity.cooldownSteps, 3);
+  assert.equal(paused.folds, first.folds);
+  assert.equal(paused.savedTokens, first.savedTokens);
+  x.engine.liveConfig = { stageFold: false };
+  assert.equal((await status()).l3Activity.enabled, false);
+  assert.ok(c.foldPausedForTurn);
+  const slash = await controlStatus(x.engine, x.agent, c);
+  assert.equal(slash.l3Activity, undefined);
+  assert.deepEqual(slash.l3SinceAttach, first.l3Activity.sinceAttach);
+});
+
 test("status distinguishes L3 requests, policy decisions, notices and actual checkpoints", async t => {
   const x = await setup(t);
   const run = await commands(x);
