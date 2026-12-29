@@ -25,7 +25,8 @@ import { validateV4 } from "../repair-v4.js";
 async function local(t, fail = false) {
   const x = await setup(t);
   x.begin();
-  for (let i = 0; i < 13; i++) x.round("local-" + i);
+  // Keep the real L2 replacement above the default 60k floor before testing V4 recovery.
+  for (let i = 0; i < 14; i++) x.round("local-" + i);
   x.end();
   x.capture();
   let failures = 0;
