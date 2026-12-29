@@ -4238,6 +4238,94 @@ for (const penroPreset of ["latest", "experimental"]) {
   });
 }
 
+const buildError = "src/app.ts(17,3): error TS2322: Type 'string' is not assignable to type 'number'.";
+const buildLog = (at, entry) => Array.from({ length: 1001 }, (_, i) => i + 1 === at ? entry :
+  JSON.stringify({ level: "info", line: i + 1, message: "waiting for upstream service" }));
+
+for (const penroPreset of ["latest", "experimental"]) {
+  test(penroPreset + ": failed build previews keep the diagnostic across the NDJSON sample boundary", async t => {
+    const x = await setup(t, { penroPreset });
+    x.begin();
+    const result = { value: { kind: "foreground", exitCode: 2 } };
+    for (const at of [16, 17, 501, 985, 986]) {
+      const id = "mixed" + at;
+      const raw = buildLog(at, buildError).join(at % 2 ? "\r\n" : "\n");
+      const out = await ingress(x, id, raw, "shell", { result });
+      const text = rowText(out);
+      assert.ok(text.includes(" @ line " + at + "] " + buildError), id);
+      assert.doesNotMatch(text, /NDJSON \(1001 records\)/);
+      assert.ok(text.endsWith("\n[exit code: 2]"));
+      assert.ok(text.includes("[shadow:ingress:" + id + "]"));
+      assert.ok(x.meter.estimateMessage({ role: "tool", content: out.content }) <= 650);
+    }
+    const page = await x.context({ action: "read", target: "ingress:mixed501#L501" });
+    assert.equal(page.lines[0].text.trimEnd(), buildError);
+    const mixed = buildLog(502, "Error: missing input");
+    mixed[500] = "error: 0";
+    const other = rowText(await ingress(x, "standalone", mixed.join("\n"), "shell", { result }));
+    assert.ok(other.includes(" @ line 502] Error: missing input"));
+  });
+}
+
+test("failed build previews give explicit severity priority over sample edges within the frame budget", async t => {
+  const x = await setup(t);
+  x.begin();
+  const row = '{"level":"error","message":"missing source map","id":9007199254740993}';
+  const rows = buildLog(501, row);
+  rows[0] = rows[1000] = JSON.stringify({ level: "info", message: "start ".repeat(106) });
+  rows[22] = "";
+  const id = "d".repeat(240);
+  const raw = rows.join("\n") + "\n[exit code: 2]";
+  const out = await ingress(x, id, raw);
+  const text = rowText(out);
+  assert.ok(text.includes(" @ line 501] " + row));
+  assert.equal(text.split("[exit code: 2]").length, 2);
+  assert.ok(text.endsWith("\n[exit code: 2]"));
+  assert.ok(x.meter.estimateMessage({ role: "tool", content: out.content }) <= 650);
+  const successful = rowText(await ingress(x, "ok-log", rows.join("\n") + "\n[exit code: 0]"));
+  assert.doesNotMatch(successful, /missing source map| @ line 501/);
+  assert.ok(successful.endsWith("\n[exit code: 0]"));
+});
+
+test("a zero failure count cannot claim the first diagnostic in plain build previews", async t => {
+  const x = await setup(t);
+  x.begin();
+  const body = "waiting for response\n".repeat(1000);
+  const log = (prefix, error) => prefix + "\n" + body + error + "\n" + body + "[exit code: 1]";
+  const built = rowText(await ingress(x, "decoy", log("0 failed tests in cache", buildError)));
+  assert.ok(built.includes(" @ line 1002] " + buildError));
+  const generic = rowText(await ingress(x, "fallback", log("failed: 0, 0 failed", "Error: missing key")));
+  assert.match(generic, /\[first error @ line 1002\] Error: missing key/);
+  const positive = rowText(await ingress(x, "positive", log("10 failed tests", "done")));
+  assert.match(positive, /\[first error @ line 1\] 10 failed tests/);
+  const inline = "0 failed " + ".".repeat(700) + " Error: missing key";
+  const same = rowText(await ingress(x, "same", log("start", inline)));
+  assert.match(same, /\[first error @ line 1002\] .*Error: missing key/);
+});
+
+test("bounded build preview search keeps a long line's exact compiler marker or leaves it for recall", async t => {
+  const x = await setup(t);
+  x.begin();
+  const code = "error TS2322";
+  const row = JSON.stringify({ level: "error", message: "🚀".repeat(450) + buildError });
+  const raw = buildLog(501, row).join("\n");
+  const out = await ingress(x, "wide-log", raw, "shell", { result: { isError: true } });
+  const text = rowText(out);
+  assert.ok(text.includes("[diagnostic @ line 501] column " + row.indexOf(code) + ": " + code));
+  assert.ok(text.isWellFormed());
+  assert.doesNotMatch(text, /\[exit code:/);
+  const page = await x.context({ action: "read", target: "ingress:wide-log", offset: 501, column: row.indexOf(code), limit: 1 });
+  assert.ok(page.lines[0].text.startsWith(code));
+
+  // The bounded scan must not present a truncated code as a shorter code.
+  const rows = buildLog(501, "");
+  const prefix = rows.slice(0, 500).join("\n").length + 1;
+  rows[500] = "x".repeat(200000 - prefix - " error TS23".length) + " " + code;
+  const edge = rowText(await ingress(x, "scan-edge", rows.join("\n") + "\n[exit code: 1]"));
+  assert.doesNotMatch(edge, /error TS|diagnostic @/);
+  assert.ok(edge.endsWith("\n[exit code: 1]"));
+});
+
 test("ingress savings reprice the frame when five digits become four", async t => {
   const x = await setup(t);
   x.begin();

@@ -20,7 +20,13 @@ const excluded = new Set([
   "live_compact_context", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
 ]);
 const MAX_TRACKED_OFFLOADS = 256;
+const DIAGNOSTIC_SCAN_CHARS = 200000;
 const diagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
+const zeroCount = /\b0[ \t]+(?:errors?|fail(?:ed|ures?)?)\b|\b(?:errors?|fail(?:ed|ures?)?)["']?[ \t]*[:=][ \t]*0\b(?!\.)/;
+const logSignals = new RegExp(`${zeroCount.source}|(${diagnostic.source})`, "gi");
+const compilerError = /\berror[ \t]+[a-z]{1,8}\d{2,}\b|:\d{1,9}(?::\d{1,9})?:[ \t]*(?:fatal[ \t]+)?error\b/i;
+const errorLevel = /"(?:level|severity)"[ \t]*:[ \t]*"(?:error|fatal|critical|panic)"/i;
+const standaloneError = /^[ \t]*(?:[\w.]{1,64})?(?:error|exception)[ \t]*:(?![ \t]*0\b)/i;
 
 function touchesVault(name, args) {
   const root = resolve(shadowDirectory());
@@ -81,24 +87,59 @@ function structured(text, lines, estimate, highlight) {
       )
     )
       return;
-    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${jsonSample(records[0], 700)}\nLast: ${jsonSample(records.at(-1), 700)}`;
+    const label = records.length <= 32 ? `NDJSON (${records.length} records)`
+      : `NDJSON edge samples (${records.length} nonempty lines)`;
+    return `${label} keys: ${keys(first)}\nFirst: ${jsonSample(records[0], 700)}\nLast: ${jsonSample(records.at(-1), 700)}`;
   } catch {}
+}
+
+// Bound the additional search for a failed command, including on very long
+// single lines. A match is an excerpt, never a source of exit status.
+function failureSignal(lines, sampled) {
+  let remaining = DIAGNOSTIC_SCAN_CHARS;
+  for (let i = 0; i < lines.length && remaining > 0; i++) {
+    const line = lines[i].slice(0, remaining);
+    // A plain error between JSON records would otherwise miss the log fallback.
+    const match = compilerError.exec(line) || errorLevel.exec(line) || (sampled && standaloneError.exec(line));
+    if (match && (line.length === lines[i].length || match.index + match[0].length < line.length))
+      return { error: i, at: match.index, token: match[0] };
+    remaining -= line.length + 1;
+  }
+}
+
+function firstLogSignal(lines, modern) {
+  const first = lines.findIndex(line => diagnostic.test(line));
+  if (first < 0) return;
+  const at = lines[first].search(diagnostic);
+  if (!modern) return { error: first, at };
+  // Keep the original unlimited first lookup. Bound the extra search past
+  // zero counts, including a later error on the same line.
+  let remaining = DIAGNOSTIC_SCAN_CHARS;
+  for (let error = first; error < lines.length && remaining > 0; error++) {
+    const start = error === first ? Math.max(0, at - 32) : 0;
+    const line = lines[error].slice(0, start + remaining);
+    logSignals.lastIndex = start;
+    let match;
+    while ((match = logSignals.exec(line)))
+      if (match[1]) return { error, at: match.index };
+    remaining -= line.length - start + 1;
+  }
 }
 
 // Locate the diagnostic once. A narrower excerpt keeps the match itself
 // while giving up both context around it and bytes at the log edges.
-function logExcerpt(lines) {
+function logExcerpt(lines, modern, signal) {
   const head = lines.slice(0, 30).join("\n").slice(0, 1500);
   const tail = lines.slice(-35).join("\n").slice(-1750);
-  const error = lines.findIndex(line => diagnostic.test(line));
-  const at = error >= 0 ? lines[error].search(diagnostic) : -1;
+  const { error = -1, at } = signal || firstLogSignal(lines, modern) || {};
   const omitted = lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]";
   return (width = 1500) => {
     const parts = [head.slice(0, width)];
     if (error >= 0) {
       const before = Math.min(150, Math.floor(width / 3));
       const after = Math.min(450, Math.max(48, width));
-      parts.push(`[first error @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - before), at + after)}`);
+      const label = signal ? "diagnostic" : "first error";
+      parts.push(`[${label} @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - before), at + after)}`);
     }
     return [...parts, omitted, tail.slice(-Math.ceil(width * 7 / 6))].join("\n");
   };
@@ -241,8 +282,19 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
     : !result.isError && paperStructured(text, lines);
   const withoutStatus = text => marker && text.trimEnd().endsWith(marker)
     ? text.trimEnd().slice(0, -marker.length).replace(/\r$/, "") : text;
-  const excerpt = !sample && logExcerpt(rawLines);
+  const signal = modern && !receipt && (result.isError || interrupted || !successful) && failureSignal(rawLines, !!sample);
+  const excerpt = !sample && logExcerpt(rawLines, modern, signal);
   let body = withoutStatus(sample || excerpt());
+  let hint, markerHint;
+  if (sample && signal) {
+    // Include a complete source line or just its exact marker. Never clip
+    // inside a JSON string, number or escape to make room for an edge sample.
+    const line = rawLines[signal.error];
+    const label = `[diagnostic @ line ${signal.error + 1}]`;
+    markerHint = `${label} column ${signal.at}: ${signal.token.length <= 120 ? signal.token : "[read original]"}`;
+    hint = line.length <= 600 ? `${label} ${line}` : markerHint;
+    body += "\n" + hint;
+  }
   const notice = eligible && revisionNotice?.text;
   // A verified comparison stands alone. An unverified predecessor warning
   // belongs with the current snapshot, never a value from a previous call.
@@ -308,9 +360,12 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
   }
   selected ??= price(gap ? body + "\n" + gap : body);
   if (modern && selected.cost > budget) {
-    // Keep the first diagnostic and terminal status when clipping log edges.
+    // Keep the selected diagnostic and terminal status when clipping log edges.
     // Never cut a structured literal or drop a mandatory provenance warning.
-    if (excerpt && !notice && !gap) {
+    if (hint) {
+      selected = price(hint);
+      if (selected.cost > budget && hint !== markerHint) selected = price(markerHint);
+    } else if (excerpt && !notice && !gap) {
       // The ID occurs four times and the block overhead is meter-specific.
       // Try the usual compact size first, then fit the full emitted frame.
       const clipped = width => price(withoutStatus(excerpt(width)).toWellFormed());
