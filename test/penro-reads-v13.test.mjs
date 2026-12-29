@@ -10,7 +10,7 @@ import {
 } from "../penro-read-targets.js";
 import { readIngress } from "../penro-ingress-kind.js";
 import { PolicyController, POLICY_PRIORS } from "../penro-policy.js";
-import { archive, loadArchive } from "../penro-vault.js";
+import { archive, loadArchive, readArchive } from "../penro-vault.js";
 import { shadowDirectory } from "../shadow.js";
 import { setup, outerCall } from "./helpers/hybrid.mjs";
 
@@ -437,6 +437,61 @@ test("v1.3 frozen controllers retain the full native and PTC result without crea
   assert.throws(() => loadArchive(x.session, "ingress:frozen-ptc"));
 });
 
+test("small archive pages price the entire result once, including ranges and the next matching line", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  x.notice();
+  const rows = Array.from({ length: 960 }, (_, i) => `通过-${i + 1}-仮名🙂`);
+  const event = x.round("same", rows.join("\n"));
+  x.round("same", "other result");
+  const target = "same#S" + event.seq;
+  const prices = [];
+  const read = args => readArchive(x.session, { target, ...args }, json => {
+    prices.push(json);
+    return x.controller().estimate(json);
+  });
+  const actual = [];
+  for (let offset = 1; offset != null;) {
+    const page = read({ offset });
+    assert.equal(prices.at(-1), JSON.stringify(page));
+    actual.push(...page.lines.map(row => row.text));
+    offset = page.nextOffset;
+  }
+  assert.deepEqual(actual, rows);
+  assert.equal(prices.length, 6);
+  const filtered = read({ target: target + "#L2-L40", query: "3-", limit: 2 });
+  assert.deepEqual(filtered.lines, [3, 13].map(line => ({ line, text: rows[line - 1] })));
+  assert.equal(filtered.nextOffset, 23);
+  assert.equal(prices.at(-1), JSON.stringify(filtered));
+  assert.equal(prices.length, 7);
+});
+
+test("archive limits price the actual next offset before returning a partial page", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  const offset = 10000;
+  const rows = ["ab🙂cd".repeat(25), "two", "three", "four"];
+  const event = x.round("bound", "\n".repeat(offset - 1) + rows.join("\n"));
+  x.round("bound", "another result");
+  const target = "bound#S" + event.seq;
+  // A five-digit cursor costs one byte more than null. Exercise both the
+  // line limit and rollback of a following row that did not fit.
+  for (const count of [1, 2, 3]) for (const limit of [count, rows.length]) {
+    const withoutCursor = JSON.stringify({ target, totalLines: offset + rows.length - 1, offset, nextOffset: null,
+      lines: rows.slice(0, count).map((text, i) => ({ line: offset + i, text })) });
+    const price = json => 3900 + Buffer.byteLength(json) - Buffer.byteLength(withoutCursor);
+    const page = readArchive(x.session, { target, offset, limit }, price);
+    assert.ok(price(JSON.stringify(page)) <= 3900);
+    assert.equal(page.nextOffset, offset + count - 1);
+    if (count === 1) {
+      assert.ok(page.nextColumn > 0 && page.nextColumn < rows[0].length);
+      assert.ok(page.lines[0].text.isWellFormed());
+      const rest = readArchive(x.session, { target, offset: page.nextOffset, column: page.nextColumn }, () => 10);
+      assert.equal(page.lines[0].text + rest.lines[0].text, rows[0]);
+    } else assert.deepEqual(page.lines.map(r => r.text), rows.slice(0, count - 1));
+  }
+});
+
 test("long queries expose a distant literal match without changing the sequential read", async t => {
   const x = await setup(t);
   x.begin();
@@ -488,7 +543,6 @@ test("long query hints respect line bounds, Unicode, duplicates and the page bud
 });
 
 test("a hit that cannot fit does not block reading or change source accounting", async t => {
-  const { readArchive } = await import("../penro-vault.js");
   const x = await setup(t);
   x.begin();
   const target = "fold:bd1291af-5d26-4dfe-88e4-644af46af422";
@@ -655,7 +709,6 @@ test("v1.3 failed PTC archive reads remain pending until one successful read", a
 });
 
 test("#229 optional hit cannot shorten the normal 8000-column page or split a surrogate", async t => {
-  const { readArchive } = await import("../penro-vault.js");
   const x = await setup(t);
   x.begin();
   const target = "ingress:columns";

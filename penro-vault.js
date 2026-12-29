@@ -363,23 +363,55 @@ export function readArchive(session, args, estimate, origin, onContent) {
   const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
-  const fits = () => estimate(JSON.stringify(result)) <= 3900;
-  for (let i = offset - 1; i < end; i++) {
-    if (query && !lines[i].includes(query)) continue;
-    if (result.lines.length >= Math.min(500, limit)) {
-      result.nextOffset = i + 1;
-      break;
+  // Keep at most one page of line numbers plus its cursor. A rejected trial
+  // must not scan a sparse query twice or retain anything between reads.
+  const cap = Math.min(500, limit), numbers = [];
+  let scan = offset;
+  const lineAt = index => {
+    while (numbers.length <= index && scan <= end) {
+      const n = scan++;
+      if (!query || lines[n - 1].includes(query)) numbers.push(n);
     }
-    const start = i === offset - 1 ? column : 0;
-    if (start && /[\uDC00-\uDFFF]/.test(lines[i][start]) && /[\uD800-\uDBFF]/.test(lines[i][start - 1])) denied();
-    const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
+    return numbers[index] ?? null;
+  };
+  if (column && lineAt(0) === offset && /[\uDC00-\uDFFF]/.test(lines[offset - 1][column]) &&
+      /[\uD800-\uDBFF]/.test(lines[offset - 1][column - 1])) denied();
+  const trySmallPage = () => {
+    const maxBytes = 8 * 1024;
+    let units = 0;
+    for (let j = 0; j < cap; j++) {
+      const line = lineAt(j);
+      if (line === null) break;
+      const start = line === offset ? column : 0;
+      units += Math.max(0, lines[line - 1].length - start);
+      if (units > maxBytes) return false;
+      result.lines.push({ line, text: lines[line - 1].slice(start) });
+    }
+    if (!result.lines.length) return true;
+    result.nextOffset = lineAt(result.lines.length);
+    const json = JSON.stringify(result);
+    return Buffer.byteLength(json) <= maxBytes && estimate(json) <= 3900;
+  };
+  const fits = () => estimate(JSON.stringify(result)) <= 3900;
+  const small = trySmallPage();
+  if (!small) result.lines.length = 0;
+  for (let j = 0; !small && j < cap; j++) {
+    const line = lineAt(j);
+    if (line === null) break;
+    const i = line - 1, start = line === offset ? column : 0;
+    const row = { line, text: lines[i].slice(start, start + 16000) };
     result.lines.push(row);
-    if (start + row.text.length < lines[i].length || !fits()) {
-      result.nextOffset = i + 1;
+    const clipped = start + row.text.length < lines[i].length;
+    // If the next row fails, popping it restores the exact page we priced.
+    if (!clipped) result.nextOffset = lineAt(j + 1);
+    if (clipped || !fits()) {
+      result.nextOffset = line;
       if (result.lines.length > 1) {
         result.lines.pop();
         break;
       }
+      // An over-budget complete line needs a strictly shorter fragment.
+      if (!clipped) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
       const trimPage = () => {
         while (row.text) {
           if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
