@@ -147,12 +147,23 @@ function observeFirstStep(first, event) {
   first.result = stepUsage(data.usage);
 }
 
+const count = n => Number.isSafeInteger(n) && n >= 0;
+
+// DSH reports uncached input, cache reads, cache writes and output as
+// disjoint counts. A matching total alone cannot prove a cache reading.
+function measuredPrompt(usage) {
+  const { inputTokens, cacheReadTokens, cacheWriteTokens = 0, outputTokens, totalTokens } = usage ?? {};
+  if (!count(inputTokens) || !count(cacheReadTokens) || !count(cacheWriteTokens)) return null;
+  const prompt = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (!positive(prompt)) return null;
+  if (totalTokens !== undefined &&
+      (!count(totalTokens) || !count(outputTokens) || totalTokens !== prompt + outputTokens)) return null;
+  return prompt;
+}
+
 function stepUsage(usage) {
-  const { inputTokens, cacheReadTokens, cacheWriteTokens = 0 } = usage ?? {};
-  const valid = [inputTokens, cacheReadTokens, cacheWriteTokens].every(n => Number.isSafeInteger(n) && n >= 0);
-  const total = valid && inputTokens + cacheReadTokens + cacheWriteTokens;
-  return positive(total) ? { cacheReadTokens, measuredPromptTokens: total }
-    : { cacheReadTokens: null, measuredPromptTokens: null };
+  const measuredPromptTokens = measuredPrompt(usage);
+  return { cacheReadTokens: measuredPromptTokens === null ? null : usage.cacheReadTokens, measuredPromptTokens };
 }
 
 // Only the parent's own catalog can add a child. A relayed message, a task
@@ -208,12 +219,14 @@ export function observePrompt(state, event, session) {
   if (event.type !== "assistant/message" || event.data?.interrupted) return;
   const u = event.data?.usage;
   if (!u) return;
-  const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
-  if (!Number.isSafeInteger(prompt) || prompt <= 0) return;
+  const measured = measuredPrompt(u);
+  // Prompt pressure is still useful when the cache share is unknown.
+  const prompt = measured ?? ((u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0));
+  if (!positive(prompt)) return;
   state.peakTokens = Math.max(state.peakTokens ?? 0, prompt);
-  if (Number.isSafeInteger(u.cacheReadTokens) && u.cacheReadTokens >= 0 && u.cacheReadTokens <= prompt) {
+  if (measured !== null) {
     state.cacheReads = (state.cacheReads ?? 0) + u.cacheReadTokens;
-    state.promptTokens = (state.promptTokens ?? 0) + prompt;
+    state.promptTokens = (state.promptTokens ?? 0) + measured;
   }
 }
 

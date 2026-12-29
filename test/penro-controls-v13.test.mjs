@@ -170,13 +170,20 @@ test("first-step cache keeps real misses, missing counters, callback gaps and di
     bindStats(state, session, data => data.kind);
     assert.equal(send(session, { inputTokens: 1, cacheReadTokens: 2 }).state, "unavailable");
   }
+  const zero = send(fresh(), { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 10, outputTokens: 0, totalTokens: 10 });
+  assert.deepEqual([zero.cacheReadTokens, zero.measuredPromptTokens, state.promptTokens], [0, 10, 10]);
   for (const usage of [undefined, { inputTokens: 100 }, { cacheReadTokens: 70 },
+    { inputTokens: 10, cacheReadTokens: 40, totalTokens: 50 },
+    { inputTokens: 10, cacheReadTokens: 40, outputTokens: -1, totalTokens: 49 },
+    { inputTokens: 10, cacheReadTokens: 40, outputTokens: 0, totalTokens: "50" },
+    { inputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 0, outputTokens: 1, totalTokens: 2 ** 53 },
     { inputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: -5 },
     { inputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 1 }]) {
     const status = send(fresh(), usage);
     assert.equal(status.state, "observed");
     assert.equal(status.measuredPromptTokens, null);
     assert.equal(status.cacheReadTokens, null);
+    assert.equal(state.promptTokens, undefined);
   }
 });
 
@@ -853,8 +860,8 @@ test("the first completed request after either native summary survives every rep
   function append(type, data, options) {
     events.push({ seq: events.length, type, data, ...options });
   }
-  const reply = (read, interrupted = false) => append("assistant/message", {
-    interrupted, usage: { inputTokens: 9, cacheWriteTokens: 1, cacheReadTokens: read },
+  const reply = (read, interrupted = false, extra = {}) => append("assistant/message", {
+    interrupted, usage: { inputTokens: 9, cacheWriteTokens: 1, cacheReadTokens: read, ...extra },
   }, { surfaceOp: "append" });
   const checkpoint = (kind, provider = "host", mismatch = false) => {
     const id = "c-" + events.length;
@@ -897,6 +904,10 @@ test("the first completed request after either native summary survives every rep
   reply(undefined);
   reply(50);
   await verify({ state: "observed", cacheReadTokens: null, measuredPromptTokens: null }, 3);
+  checkpoint("compact-checkpoint");
+  reply(90, false, { outputTokens: 3, totalTokens: 102 }); // Missing the cache write.
+  reply(50);
+  await verify({ state: "observed", cacheReadTokens: null, measuredPromptTokens: null }, 4);
 });
 
 test("afterCompact recovers the first completed reply missed during stand-down", t => checkNativeGap(t, "reply"));

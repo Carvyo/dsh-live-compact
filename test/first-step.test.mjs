@@ -184,6 +184,33 @@ test("first step: dock keeps the first request separate from later usage, includ
   assert.deepEqual((await status(reopened)).firstStepPrefix, first);
 });
 
+test("first step: a contradictory usage total cannot supply a dock receipt or dilute later hits", async t => {
+  const config = { firstStepPrefix: true, localCut: false, stageFold: false };
+  for (const blocks of [[], [rules]]) {
+    const x = await setup(t, config);
+    await request(x, 1, 1, task, blocks,
+      { inputTokens: 59200, cacheReadTokens: 59000, outputTokens: 100, totalTokens: 59300 });
+    const first = await status(x);
+    assert.equal(first.prefixOptimization.firstUsage, undefined);
+    assert.deepEqual(first.firstStepPrefix, blocks.length ? { state: "observed", instructions: true, skills: false,
+      cacheReadTokens: null, measuredPromptTokens: null } : { state: "absent" });
+    assert.deepEqual([first.cacheReadTokens, first.measuredPromptTokens, first.cacheHitRate], [null, null, null]);
+
+    await request(x, 1, 2, message("user"), [], { inputTokens: 100, outputTokens: 5, totalTokens: 105 });
+    await request(x, 1, 3, message("user"), [], { inputTokens: 60, cacheReadTokens: 120, cacheWriteTokens: 20,
+      outputTokens: 7, reasoningTokens: 3, totalTokens: 207 });
+    await request(x, 1, 4, message("user"), [], { inputTokens: 100, cacheReadTokens: 0 });
+    const restored = await setup(t, config, {
+      header: x.session.header, events: [...x.session.snapshotEvents()], inheritedEventCount: 0,
+    });
+    for (const view of [await status(x), await status(restored)]) {
+      assert.deepEqual(view.firstStepPrefix, first.firstStepPrefix);
+      assert.equal(view.prefixOptimization.firstUsage, undefined);
+      assert.deepEqual([view.cacheReadTokens, view.measuredPromptTokens, view.cacheHitRate], [120, 300, 0.4]);
+    }
+  }
+});
+
 test("first step: independent relay can have an observed prefix without reported cache reads", async t => {
   const x = await setup(t, { firstStepPrefix: true, localCut: false });
   assert.deepEqual(await request(x, 1, 1, relay, [skills], { inputTokens: 90, outputTokens: 4 }), [skills, relay]);
