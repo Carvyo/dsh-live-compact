@@ -275,7 +275,7 @@ const all = (node, match) => Array.isArray(node) ? node.flatMap((child) => all(c
 const button = (tree, label) => all(tree, (node) => node.type === "button" && textOf(node) === label)[0];
 
 // Small hook/DOM contract double: no browser, server, React package, or timers are started.
-function clientHarness({ portal = true, width = 1000, language = "en", scope } = {}) {
+function clientHarness({ portal = true, width = 1000, language = "en", scope, controller = AbortController } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [], listeners = { document: new Map(), window: new Map() };
   // Keep request deadlines and coalesced updates independent of the poll clock.
   const timeouts = new Map();
@@ -312,7 +312,7 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   });
   const document = { ...target("document"), hidden: false, body: {} };
   const window = { ...target("window"), innerWidth: width, innerHeight: 700 };
-  const context = vm.createContext({ document, window, AbortController,
+  const context = vm.createContext({ document, window, AbortController: controller,
     setInterval(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; }, clearInterval(id) { timers.delete(id); },
     setTimeout(fn, ms) { timeouts.set(++timerId, { fn, at: now + ms }); return timerId; }, clearTimeout(id) { timeouts.delete(id); },
     fetch(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); },
@@ -1083,6 +1083,65 @@ test("denied actions and denied readbacks immediately drop the previous snapshot
     client.respond(readback ? 2 : 1, {}, code);
     await client.flush();
     assert.equal(client.tree(), null);
+    assert.equal(client.timeouts.size, 0);
+    client.unmount();
+  }
+});
+
+test("expired headers and bodies cannot update the poll while its timeout is settling", async () => {
+  for (const headers of [false, true]) {
+    const client = await readyClient({ controller: null });
+    client.tick();
+    const pending = client.requests[1];
+    assert.equal(pending.options.signal, undefined);
+    let late;
+    if (headers) {
+      pending.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { late = resolve; }) });
+      await client.flush();
+    }
+    client.advance(10000);
+    if (headers) late(snapshot("session-a", { activeTokens: 51000 }));
+    else client.respond(1, {}, 403);
+    await client.flush();
+    assert.match(textOf(client.tree()), /Stale data.*42K/);
+    client.tick();
+    client.respond(2, snapshot("session-a", { activeTokens: 67000 }));
+    await client.flush();
+    assert.match(textOf(client.tree()), /67K/);
+    client.unmount();
+    assert.equal(client.timeouts.size, 0);
+  }
+});
+
+test("a retried child inspection rejects late permission denials and bodies without AbortController", async () => {
+  for (const headers of [false, true]) {
+    const client = clientHarness({ controller: null });
+    const root = snapshot("session-a", { firstStepPrefixEnabled: true, childCount: 1 });
+    client.render(liveProps());
+    client.respond(0, root);
+    await client.flush();
+    await openPanel(client);
+    await toggleChildren(client, true);
+    const pending = client.requests[1];
+    assert.match(pending.url, /details=1$/);
+    assert.equal(pending.options.signal, undefined);
+    let late;
+    if (headers) {
+      pending.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { late = resolve; }) });
+      await client.flush();
+    }
+    client.advance(10000);
+    await client.flush();
+    assert.equal(client.requests.length, 2);
+    button(client.tree(), "Refresh").props.onClick();
+    await client.flush();
+    assert.match(client.requests[2].url, /details=1$/);
+    client.respond(2, { ...root, children: [{ name: "fresh-row", state: "pending" }] });
+    await client.flush();
+    if (headers) late({ ...root, showStatusPill: false });
+    else client.respond(1, {}, 403);
+    await client.flush();
+    assert.match(textOf(client.tree()), /fresh-row/);
     assert.equal(client.timeouts.size, 0);
     client.unmount();
   }

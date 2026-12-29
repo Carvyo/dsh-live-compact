@@ -405,23 +405,31 @@ function registerLiveCompactPill(ctx, require, scope) {
 
   // Include reading the body in the deadline. Some hosts may ignore abort or
   // not provide AbortController at all, so also settle our own wait explicitly.
-  function dockRequest(url, options) {
+  function dockDeadline(expire) {
+    if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return () => {};
+    const timer = setTimeout(expire, 10000);
+    return () => clearTimeout(timer);
+  }
+
+  function permissionDenied(response) {
+    return response?.status === 401 || response?.status === 403;
+  }
+
+  function dockRequest(read, atDeadline) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
-    let abort, timer;
-    const clear = () => {
-      if (timer != null) clearTimeout(timer);
-      timer = null;
-    };
+    let abort, clear;
     const result = new Promise((resolve, reject) => {
       abort = () => {
         clear();
         reject(Error("Live Compact request cancelled"));
         controller?.abort();
       };
-      if (typeof setTimeout === "function" && typeof clearTimeout === "function") timer = setTimeout(abort, 10000);
-      fetch(url, { ...options, ...(controller && { signal: controller.signal }) })
-        .then(async response => ({ response, status: response.ok && !controller?.signal.aborted && await response.json() }))
-        .then(resolve, reject);
+      clear = dockDeadline(() => {
+        if (!atDeadline) return abort();
+        resolve(atDeadline());
+        controller?.abort();
+      });
+      read(controller).then(resolve, reject);
     });
     return { abort, result: result.finally(clear) };
   }
@@ -434,20 +442,32 @@ function registerLiveCompactPill(ctx, require, scope) {
       setSnapshot(null);
       if (!selector) return;
       let active = true;
-      const request = dockRequest("/api/live-compact/status?sessionId=" + encodeURIComponent(id) + "&details=" + selector, {
-        credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
-      });
+      const abort = typeof AbortController === "function" ? new AbortController() : null;
       const finish = value => { if (active) setSnapshot({ id, selector, revision, value }); };
+      let response;
+      const clear = dockDeadline(() => {
+        // A denial is conclusive even if releasing the body is still pending.
+        if (active && permissionDenied(response)) deny();
+        else finish({});
+        active = false;
+        abort?.abort();
+      });
       (async () => {
         try {
-          const { response, status: value } = await request.result;
+          response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id) + "&details=" + selector, {
+            credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+            ...(abort && { signal: abort.signal }),
+          });
           if (!active) return;
           if (response.status === 401 || response.status === 403) return deny();
+          const value = response.ok && await response.json();
+          if (!active) return;
           if (sameStatus(value, id) && value.showStatusPill === false) return deny(value);
           finish(sameStatus(value, id) ? value : {});
         } catch { finish({}); }
+        finally { clear(); }
       })();
-      return () => { active = false; request.abort(); };
+      return () => { active = false; clear(); abort?.abort(); };
     }, [id, selector, revision, deny]);
     if (selector && snapshot?.id === id && snapshot.selector === selector && snapshot.revision === revision)
       return snapshot.value;
@@ -598,11 +618,7 @@ function registerLiveCompactPill(ctx, require, scope) {
       const { hidden, unmanaged } = visibility.current;
       if (!id || (hidden && !(recoverOwnership && unmanaged)) || poll.current || action.current ||
           (typeof document !== "undefined" && document.hidden)) return;
-      const request = dockRequest("/api/live-compact/status?sessionId=" + encodeURIComponent(id), {
-        credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
-      });
       const revision = ++generation.current;
-      poll.current = request;
       const current = () => poll.current === request && generation.current === revision && currentId.current === id;
       const missing = () => {
         // A failed probe is not evidence that this plugin owns the child again.
@@ -617,23 +633,36 @@ function registerLiveCompactPill(ctx, require, scope) {
         const at = lastUpdate.current;
         if (at != null) setStale(previous => previous ?? { at });
       };
-      try {
-        const { response, status } = await request.result;
-        if (!current()) return;
+      let response;
+      const request = dockRequest(async controller => {
+        response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id), {
+          credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+          ...(controller && { signal: controller.signal }),
+        });
         if (!response.ok) {
-          if ([401, 403].includes(response.status)) {
-            denied.current = id;
-            lastUpdate.current = null;
-            setStale(null);
-            setData(null);
-            setOpen(false);
-          } else if (response.status === 404) missing();
-          else failed();
-          return;
+          if (current() && [401, 403].includes(response.status)) {
+            return { forbidden: true };
+          }
+          return { absent: response.status === 404 };
         }
-        if (!sameStatus(status, id)) return failed();
-        denied.current = null;
-        receive(status);
+        return { status: await response.json() };
+      }, () => ({ forbidden: permissionDenied(response), absent: response?.status === 404 }));
+      poll.current = request;
+      // Commit only the result that won the deadline, never a late reply.
+      try {
+        const { forbidden, absent, status } = await request.result;
+        if (!current()) return;
+        if (forbidden) {
+          denied.current = id;
+          lastUpdate.current = null;
+          setStale(null);
+          setData(null);
+          setOpen(false);
+        } else if (absent) missing();
+        else if (sameStatus(status, id)) {
+          denied.current = null;
+          receive(status);
+        } else failed();
       } catch { failed(); }
       finally { if (poll.current === request) poll.current = null; }
     }, [id, child, receive]);
@@ -725,10 +754,15 @@ function registerLiveCompactPill(ctx, require, scope) {
     const sendAction = useCallback(async (payload) => {
       if (!id || currentId.current !== id || action.current || restrictChild || preview || stale || readOnly.current) return;
       cancelPoll();
-      const request = dockRequest("/api/live-compact/action", {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ sessionId: id, ...payload }),
+      const request = dockRequest(async controller => {
+        const response = await fetch("/api/live-compact/action", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ sessionId: id, ...payload }),
+          ...(controller && { signal: controller.signal }),
+        });
+        const status = response.ok && !controller?.signal.aborted && await response.json();
+        return { response, status };
       });
       action.current = request;
       setConfirming(false);
