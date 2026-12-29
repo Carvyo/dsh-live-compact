@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
+import { setImmediate as nextTick } from "node:timers/promises";
+import { sessionDir, shadowAccessFuseBuffer, shadowDirectory, shadowMaxBytes } from "../shadow.js";
+import { rawName } from "../raw.js";
 import Spine from "../index.js";
 import { usesWindowPressure } from "../adapter.js";
 import { createAssistantMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -834,6 +838,200 @@ test("#195 a pending session/event capture cannot fall back to detached mode whe
   await x.engine.flushPendingCaptures();
   assert.equal(capture.mock.callCount(), 0);
   assert.equal(x.engine.pendingCaptures.size, 0);
+});
+
+async function rawSession(t, shadow) {
+  const x = await setup(t, { auto: true }, undefined, shadow);
+  const pruner = x.ctx.get("toolResultPruner");
+  const original = t.mock.fn();
+  pruner.pruneSession = original;
+  x.engine.ensurePruneGuard();
+  t.after(x.ctx.sessions.enter(x.session));
+  x.ctx.sessions.announce(x.session);
+  x.begin();
+  return { ...x, prune: () => pruner.pruneSession(x.session), prunes: () => original.mock.callCount() };
+}
+
+test("raw FIFO: the host cannot prune before acknowledgement or after tampering", async t => {
+  const x = await rawSession(t);
+  const { engine, session } = x;
+  const save = engine.saveRawAsync.bind(engine);
+  const ready = Promise.withResolvers(), release = Promise.withResolvers();
+  const spy = t.mock.method(engine, "saveRawAsync", async payload => {
+    const reply = await save(payload);
+    ready.resolve(reply);
+    await release.promise;
+    return reply;
+  });
+  const event = x.round("ack", "original 原文");
+  const recovery = t.mock.method(engine, "recoverVisibleRawBatch");
+  const catchup = engine.scheduleCaptureCatchup(x.agent, session.snapshotEvents(), {}, { freezeSnapshot: true });
+  const key = engine.rawKey(session, "ack");
+  const job = engine.pendingCaptureJobs.get(key);
+  assert.ok(job);
+  assert.equal(spy.mock.callCount(), 0, "the listener itself does not post a worker message");
+  x.prune();
+  let path;
+  try {
+    const reply = await Promise.race([ready.promise, job.then(() => assert.fail("missing worker result"))]);
+    path = reply.record.path;
+    assert.equal(readFileSync(path, "utf8"), "original 原文");
+    assert.equal(engine.rawSeen.has(key), false);
+    assert.equal(recovery.mock.callCount(), 0);
+    x.ctx.emit("session/event", session, event);
+    assert.equal(engine.pendingCaptureJobs.get(key), job);
+    x.prune();
+    assert.equal(x.prunes(), 0);
+    assert.equal(spy.mock.callCount(), 1);
+  } finally { release.resolve(); }
+  await engine.flushPendingCaptures(session);
+  await catchup.promise;
+  assert.ok(recovery.mock.callCount() > 0);
+  assert.equal(catchup.failed, false);
+  assert.equal(engine.rawSeen.get(key)?.ok, true);
+  x.prune();
+  assert.equal(x.prunes(), 1);
+  writeFileSync(path, "different");
+  x.prune();
+  assert.equal(x.prunes(), 1);
+});
+
+test("raw FIFO: a stale worker capacity refuses to write until a matching retry", async t => {
+  const x = await rawSession(t);
+  const { engine, session } = x;
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  const key = engine.rawKey(session, "retry");
+  const file = join(sessionDir(shadowDirectory(), session.id), rawName("retry"));
+  x.round("warm", "warm");
+  await engine.flushPendingCaptures(session);
+  assert.equal(engine.rawSeen.get(engine.rawKey(session, "warm"))?.ok, true);
+  let event;
+  try {
+    process.env.SPINE_SHADOW_MAX_BYTES = String(shadowMaxBytes() + 1);
+    event = x.round("retry", "keep until verified");
+    await engine.flushPendingCaptures(session);
+    assert.equal(engine.rawSeen.get(key)?.retryable, true);
+    x.prune();
+    assert.equal(x.prunes(), 0);
+    assert.equal(existsSync(file), false);
+    assert.equal(existsSync(file + ".meta.json"), false);
+  } finally {
+    if (previous == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  }
+  x.ctx.emit("session/event", session, event);
+  await engine.flushPendingCaptures(session);
+  assert.equal(engine.rawSeen.get(key)?.ok, true);
+  assert.equal(readFileSync(file, "utf8"), "keep until verified");
+  x.prune();
+  assert.equal(x.prunes(), 1);
+});
+
+test("raw FIFO: reject stale, absent and damaged receipts without a synchronous fallback", async t => {
+  const x = await rawSession(t);
+  const { engine, agent, session } = x, owner = agent.ctx, state = engine.stateFor(agent);
+  const save = engine.saveRawAsync.bind(engine);
+  const root = shadowDirectory(), cap = process.env.SPINE_SHADOW_MAX_BYTES;
+  const fuse = new Int32Array(shadowAccessFuseBuffer());
+  const failures = {
+    lost() { throw Object.assign(Error("lost"), { code: "ESHADOWWORKER" }); },
+    absent: () => undefined,
+    truncated(r) { writeFileSync(r.record.path, ""); return r; },
+    meta(r) { writeFileSync(r.record.path + ".meta.json", "{}"); return r; },
+    other(r) { r.record.toolCallId = "foreign-id"; return r; },
+    path(r) { r.record.path += ".other"; return r; },
+    stale(r) { state.frozen = true; return r; },
+    unbound(r) { agent.ctx = { get: () => undefined }; return r; },
+    session(r) { agent.session = { id: session.id }; return r; },
+    root(r) { process.env.SPINE_SHADOW_DIR = join(root, "new-root"); return r; },
+    cap(r) { process.env.SPINE_SHADOW_MAX_BYTES = "1024"; return r; },
+    fuse(r) { Atomics.store(fuse, 0, 1); return r; },
+    dispose(r) { x.ctx.emit("session/disposed", session); return r; },
+  };
+  const observed = [];
+  t.mock.method(engine, "saveRawAsync", async payload => {
+    const reply = await save(payload);
+    if (reply?.record?.ok) observed.push(payload.toolCallId);
+    return failures[payload.toolCallId](reply);
+  });
+  const sync = t.mock.method(engine, "captureSession");
+  for (const id of Object.keys(failures)) {
+    try {
+      x.round(id, "ordinary result");
+      await engine.flushPendingCaptures(session);
+      assert.notEqual(engine.rawSeen.get(engine.rawKey(session, id))?.ok, true, id);
+      assert.equal(engine.pendingCaptures.size, 0);
+    } finally {
+      agent.session = session;
+      agent.ctx = owner;
+      state.frozen = false;
+      process.env.SPINE_SHADOW_DIR = root;
+      if (cap == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+      else process.env.SPINE_SHADOW_MAX_BYTES = cap;
+      Atomics.store(fuse, 0, 0);
+    }
+    x.prune();
+    assert.equal(x.prunes(), 0, id);
+    assert.equal(sync.mock.callCount(), 0, id);
+  }
+  assert.deepEqual(observed, Object.keys(failures));
+});
+
+test("raw FIFO: a conflicting id cannot bless the first receipt or contaminate a sibling", async t => {
+  const x = await rawSession(t), y = await rawSession(t, shadowDirectory());
+  const save = x.engine.saveRawAsync.bind(x.engine);
+  const spy = t.mock.method(x.engine, "saveRawAsync", async payload => {
+    const receipt = await save(payload);
+    x.round("same", "conflict");
+    return receipt;
+  });
+  x.round("same", "first");
+  y.round("same", "sibling");
+  await Promise.all([x.engine.flushPendingCaptures(), y.engine.flushPendingCaptures()]);
+  const record = s => s.engine.rawSeen.get(s.engine.rawKey(s.session, "same"));
+  assert.equal(spy.mock.callCount(), 1);
+  assert.equal(record(x).reason, "duplicate-tool-call-id");
+  const receipt = await spy.mock.calls[0].result;
+  assert.equal(readFileSync(receipt.record.path, "utf8"), "first");
+  assert.equal(readFileSync(record(y).path, "utf8"), "sibling");
+  x.prune();
+  y.prune();
+  assert.equal(x.prunes(), 0);
+  assert.equal(y.prunes(), 1);
+});
+
+test("raw FIFO: bursts respect the managed worker window and preserve submission order", async t => {
+  const x = await rawSession(t), post = Worker.prototype.postMessage;
+  const held = [], calls = [];
+  let hold = true;
+  t.mock.method(Worker.prototype, "postMessage", function (...args) {
+    const payload = args[0]?.payload;
+    if (payload?.operation === "raw-capture") {
+      calls.push(payload.toolCallId);
+      if (hold) return held.push(() => post.apply(this, args));
+    }
+    return post.apply(this, args);
+  });
+  const ids = Array.from({ length: 34 }, (_, i) => "call-" + i);
+  try {
+    for (const id of ids) x.round(id, id + " ✓");
+    await nextTick();
+    assert.equal(held.length, 32);
+    assert.equal(x.engine.pendingCaptures.size, 34);
+    assert.ok(x.engine.pendingIngressWrites());
+    x.prune();
+    assert.equal(x.prunes(), 0);
+  } finally {
+    hold = false;
+    for (const send of held) send();
+  }
+  await x.engine.flushPendingCaptures(x.session);
+  assert.deepEqual(calls, ids);
+  assert.equal(x.engine.pendingIngressWrites(), undefined);
+  for (const id of ids) {
+    const record = x.engine.rawSeen.get(x.engine.rawKey(x.session, id));
+    assert.equal(readFileSync(record.path, "utf8"), id + " ✓");
+  }
 });
 
 test("#195 unbinding to undefined while awaiting the answered route stops summary pricing", async t => {

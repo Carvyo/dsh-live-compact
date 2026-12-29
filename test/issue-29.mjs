@@ -425,6 +425,9 @@ test("#29 real request header, session/event capture and idle hook cut after res
   f.add("turn/end", { turn: 1, reason: { kind: "completed" } }, 0, {});
   const agent = f.agent();
   h.ctx.emit("agent/status", { agent, status: "idle" });
+  // The idle hook and capture run concurrently. Count turns of the event
+  // loop only after the pending backup I/O is complete.
+  await h.engine.flushPendingCaptures(f.session);
   for (let i = 0; h.engine.stateFor(agent).warming && i < 30; i++) await setImmediate();
   assert.equal(h.engine.stateFor(agent).warming, false);
   assert.ok(f.summaries().length, h.warnings.join("; "));

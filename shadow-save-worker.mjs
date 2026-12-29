@@ -1,6 +1,8 @@
 import { parentPort, workerData } from "node:worker_threads";
+import { captureOwnedToolResult, hasPruneMarker } from "./raw.js";
 import {
   appendDecisionResult, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
+  ensureShadowDir, sessionDir,
   saveShadowTransaction, shadowAccessFused, shadowDirectory, shadowFileStamp, shadowMaxBytes, unregisterSelfWorkerOwner,
 } from "./shadow.js";
 
@@ -55,6 +57,24 @@ async function ingressTask(payload) {
     metaId: meta.identity, metaSize: meta.size, metaMtimeNs: meta.mtimeNs };
 }
 
+// Only the managed FIFO may capture a new, unpruned tool result. Reuse the
+// synchronous transaction (including its owner, pin, ACL and first-write
+// checks). Raw bytes are charged as before; capture never rotates the root.
+function captureRaw(payload) {
+  const { shadow, cap, sessionKey, body, toolCallId, turn, name, pathLabel } = payload;
+  if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) return;
+  const text = typeof body === "string" ? body : body.toString("utf8");
+  if (!toolCallId || hasPruneMarker(text)) return;
+  ensureShadowDir(shadow);
+  const record = captureOwnedToolResult({
+    root: shadow, dir: sessionDir(shadow, sessionKey), toolCallId, text, turn, name, pathLabel,
+  });
+  if (!record?.ok) return { record };
+  const file = shadowFileStamp(record.path), meta = shadowFileStamp(record.path + ".meta.json");
+  if (file?.size !== record.bytes || !meta?.size) return;
+  return { record, file, meta };
+}
+
 let reclaimGate = null;
 
 async function handle(id, payload) {
@@ -74,6 +94,10 @@ async function handle(id, payload) {
   }
   if (!managed) registerSelfWorkerOwner();
   try {
+    if (managed && payload.operation === "raw-capture") {
+      parentPort.postMessage({ id, ok: true, result: captureRaw(normalizeShadowBody(payload)) });
+      return;
+    }
     if (managed && payload.operation === "table-change") {
       const { shadow, cap, sessionKey, body, request } = normalizeShadowBody(payload);
       if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) {

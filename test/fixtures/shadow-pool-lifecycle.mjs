@@ -405,6 +405,50 @@ try {
     }
   }
 
+  enter("a timed-out raw write keeps its FIFO across disposal and termination");
+  {
+    let disposeOld, disposeNew;
+    const oldOwner = await setup({ after(fn) { disposeOld = fn; } });
+    const shadow = process.env.SPINE_SHADOW_DIR;
+    const newOwner = await setup({ after(fn) { disposeNew = fn; } }, {}, undefined, shadow);
+    const save = owner => owner.engine.saveRawAsync({
+      shadow, cap: 1024, sessionKey: "shared", toolCallId: "same", body: "first",
+    });
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : timer(fn, ms, ...args);
+    try {
+      const first = save(oldOwner);
+      const queue = workers.at(-1);
+      timers.shift()();
+      await assert.rejects(first, { code: "ESHADOWWORKER" });
+      await disposeOld();
+      const pending = newOwner.engine.pendingIngressWrites();
+      assert.ok(pending);
+      const attempt = save(newOwner);
+      if (workers.at(-1) !== queue) workers.at(-1).complete(0);
+      await assert.rejects(attempt, { code: "ESHADOWWORKER" });
+      const exit = Promise.withResolvers();
+      queue.terminate = () => exit.promise;
+      timers.shift()();
+      await assert.rejects(save(newOwner), { code: "ESHADOWWORKER" });
+      assert.equal(workers.at(-1), queue);
+      assert.equal(queue.posts.length, 1);
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await pending;
+      await tick();
+      assert.equal(newOwner.engine.pendingIngressWrites(), undefined);
+      const retry = save(newOwner);
+      assert.notEqual(workers.at(-1), queue);
+      workers.at(-1).complete(0);
+      await retry;
+    } finally {
+      globalThis.setTimeout = timer;
+      await disposeNew();
+    }
+  }
+
   enter("prefix receipt timeout and recovery");
   {
     let dispose;

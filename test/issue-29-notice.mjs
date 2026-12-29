@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { Session } from "@deepseek-ai/dsh-session";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -202,8 +201,8 @@ for (const engineKind of ["local", "cloud"]) {
     test(`${engineKind} ${mode}: exact notices cross within one genuine turn and survive real maintenance/commit`, async (t) => {
       const x = setup(t, { engineKind, mode });
       const { f, engine } = x;
-      await setImmediate();
-      // Real SessionStore publication has already captured every tool result.
+      // The event listener returns before the worker acknowledges a write.
+      await engine.flushPendingCaptures(f.session);
       for (const seq of x.target) {
         const event = f.session.eventAt(seq);
         assert.ok(x.published.some(([session, published]) => session === f.session && published === event));
@@ -403,7 +402,7 @@ test("real notice cuts fail closed on backup I/O, raw damage, or non-shrinking f
   for (const failure of ["backup", "raw", "shrink", "cancel"]) {
     await t.test(failure, async (t) => {
       const x = setup(t);
-      await setImmediate();
+      await x.engine.flushPendingCaptures(x.f.session);
       let restore = () => {};
       if (failure === "backup") {
         const open = fs.openSync;
@@ -415,6 +414,7 @@ test("real notice cuts fail closed on backup I/O, raw damage, or non-shrinking f
         restore = () => { mock.mock.restore(); syncBuiltinESMExports(); };
       } else if (failure === "raw") {
         const raw = x.engine.rawSeen.get(x.engine.rawKey(x.f.session, "candidate-0"));
+        assert.ok(raw?.ok, "tamper with an acknowledged backup");
         const commit = x.engine.commitSelectedSpan;
         x.engine.commitSelectedSpan = (...args) => { fs.writeFileSync(raw.path, "tampered"); return commit(...args); };
       } else if (failure === "shrink") x.ctx.tokenMeter.estimateMessage = () => 100000;

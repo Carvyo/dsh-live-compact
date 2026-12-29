@@ -1145,8 +1145,8 @@ function dispatchShadowTask(entry, payload, task) {
         entry.retired = true;
         // terminate() is asynchronous. A blocked rename can still complete
         // until the worker actually exits, even though its caller timed out.
-        const finishingReceipt = [...entry.pending.values()].some(task => task.prefixReceipt);
-        entry.timedOut = finishingReceipt;
+        const finishingWrite = [...entry.pending.values()].some(task => task.orderedWrite);
+        entry.timedOut = finishingWrite;
         for (const pending of entry.pending.values()) {
           if (pending.timer) clearTimeout(pending.timer);
           pending.reject(Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
@@ -1154,7 +1154,7 @@ function dispatchShadowTask(entry, payload, task) {
         entry.pending.clear();
         resetShadowWindow(entry);
         failShadowWaiters(entry, Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
-        if (!finishingReceipt) entry.removeEntry?.();
+        if (!finishingWrite) entry.removeEntry?.();
         entry.worker.terminate()
           .then(() => {
             entry.removeEntry?.();
@@ -1198,7 +1198,7 @@ function drainShadowWaiters(entry) {
   if (!entry || entry.retired) return;
   while (entry.waiters.length && entry.inflightTasks < SHADOW_WORKER_MAX_INFLIGHT_TASKS) {
     const waiter = entry.waiters[0];
-    if (waiter.deferred || (entry.timedOut && waiter.task.prefixReceipt)) return;
+    if (waiter.deferred || (entry.timedOut && waiter.task.orderedWrite)) return;
     // An oversized head may run alone once the window is empty.
     if (entry.inflightTasks > 0 && entry.inflightBytes + waiter.bytes > SHADOW_WORKER_MAX_INFLIGHT_BYTES) return;
     entry.waiters.shift();
@@ -1226,15 +1226,15 @@ function shadowWorkerTasks(entry) {
   return [...entry.pending.values(), ...entry.waiters.map(waiter => waiter.task)];
 }
 
-// Archive-only workers can hand off to a fresh FIFO immediately. An accepted
-// prefix receipt (including a retirement) must not land after its successor.
+// Archive-only workers can hand off to a fresh FIFO immediately. First-write
+// raw backups and prefix receipts must not land after their successors.
 // Keep that FIFO discoverable until this snapshot drains. Do not wait for
 // later arrivals or terminate a worker another owner has picked up.
 async function retireShadowWorkerEntry(entry) {
   // Hard recovery owns the barrier until a terminating writer actually exits.
   if (entry.retired) return;
   const backlog = shadowWorkerTasks(entry);
-  if (backlog.some(task => task.prefixReceipt)) {
+  if (backlog.some(task => task.orderedWrite)) {
     await Promise.allSettled(backlog.map(task => task.promise));
     if (entry.retired || entry.retiring || entry.timedOut || entry.owners.size ||
         entry.pending.size || entry.waiters.length) return;
@@ -1287,14 +1287,17 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
+  const rawCapture = payload.operation === "raw-capture";
   const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
-    prefixReceipt, ingress: payload.operation === "ingress", onMainThreadReclaim };
+    orderedWrite: prefixReceipt || rawCapture,
+    // A recall must not race publication of either kind of tool result.
+    ingress: payload.operation === "ingress" || rawCapture, onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
     // Only the head may claim capacity, even if a later, smaller body fits.
-    // Reserve the FIFO position now, but let the host synchronously capture
-    // the accepted tool result before metrics start rotating the same root.
+    // Reserve the FIFO position now, but defer metrics until the host
+    // has observed the accepted tool result and marked its raw as touched.
     const waiter = { payload, bytes, task, deferred: payload.operation === "ingress-metrics" };
     entry.waiters.push(waiter);
     if (waiter.deferred) scheduleImmediate(() => {
@@ -2959,7 +2962,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   retryableCaptureSeqsOverride = null;
   pendingCaptures = new Set();
   pendingCaptureJobs = new Map();
-  pendingCaptureKeys = new Set();
+  pendingCaptureKeys = new Map();
   pendingCatchups = new Map();
   pendingCatchupJobs = new Set();
   pendingCuts = new Set();
@@ -3243,28 +3246,45 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             this.noteCaptureResult(session, event, pinned);
             if (!pinned?.retryable) return;
           }
-          if (this.pendingCaptureKeys.has(key)) return;
-          this.pendingCaptureKeys.add(key);
+          const pending = this.pendingCaptureKeys.get(key);
+          if (pending?.session === session) {
+            // Coalesce repeat delivery, but never accept a different original
+            // under the same id while the first result is being published.
+            if (pending.event !== event) {
+              const first = messageText(pending.event.data.message), next = messageText(event.data.message);
+              if (first !== next && !hasPruneMarker(first) && !hasPruneMarker(next)) pending.conflict = true;
+            }
+            return;
+          }
+          if (pending) pending.cancelled = true; // Same durable id, a new Session.
+          const shadow = shadowDirectory(), cap = shadowMaxBytes();
+          const claim = { session, event, shadow, cap, current: () =>
+            !claim.cancelled && !this.disposed && !state?.retired && !paused(state) &&
+            (!state || this.sessionState.get(session.id) === state) &&
+            shadow === shadowDirectory() && cap === shadowMaxBytes() &&
+            hybridSettings(this.liveConfig).localCut && !this.standDown?.() && this.ownsSession(session) };
+          this.pendingCaptureKeys.set(key, claim);
           let job;
           job = new Promise((resolve) => {
             scheduleImmediate(async () => {
               try {
-                let metrics;
-                while ((metrics = pendingIngressMetrics())) await metrics;
-                if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
-                if (!this.ownsSession(session)) return;
-                const current = this.cachedCaptureFor(session, event);
-                if (!current || current.retryable) {
-                  const record = this.captureOne(session, event);
+                // A marker needs the original session for provenance and is
+                // still checked synchronously under the existing metrics fence.
+                if (hasPruneMarker(messageText(event.data.message))) {
+                  let metrics;
+                  while ((metrics = pendingIngressMetrics())) await metrics;
+                }
+                if (!claim.current()) return;
+                const record = await this.captureOne(session, event, {}, claim);
+                if (record && claim.current()) {
+                  claim.confirmed = record.ok;
                   this.noteCaptureResult(session, event, record);
-                } else {
-                  const pinned = this.pinCachedRaw(session, current);
-                  this.noteCaptureResult(session, event, pinned);
                 }
               } catch (error) {
                 noteShadowWarning(ctx.logger, error);
               } finally {
-                this.pendingCaptureKeys.delete(key);
+                if (!claim.confirmed) (bucket.unconfirmedRaw ??= new Set()).add(id);
+                if (this.pendingCaptureKeys.get(key) === claim) this.pendingCaptureKeys.delete(key);
                 this.pendingCaptures.delete(job);
                 if (this.pendingCaptureJobs.get(key) === job) this.pendingCaptureJobs.delete(key);
                 resolve();
@@ -3283,12 +3303,21 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!ownsProvider(this, agent) || this.standDown?.()) return;
         this.stateFor(agent, { created: true });
       });
+      const cancelCaptures = session => {
+        for (const pending of this.pendingCaptureKeys.values()) {
+          if (pending.session === session) pending.cancelled = true;
+        }
+      };
       ctx.on("session/disposed", session => {
+        cancelCaptures(session);
         this.sessionState.get(session.id)?.penro?.detach(session);
       });
       ctx.on("agent/disposed", ({ agent }) => {
         const state = this.sessionState.get(agent.session.id);
-        if (sameAgent(liveAgentOf(state), agent)) state.penro?.detach(agent.session);
+        if (sameAgent(liveAgentOf(state), agent)) {
+          cancelCaptures(agent.session);
+          state.penro?.detach(agent.session);
+        }
       });
       ctx.on("agent/status", ({ agent, status }) => {
         if (status !== "idle" || !ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return;
@@ -4133,6 +4162,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (task.agent.session !== task.session || !ownsAutomatic(this, task.agent) ||
             paused(this.sessionState?.get(sessionKey(task.agent))) || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
           this.finishCaptureCatchup(task);
+          return;
+        }
+        // Do not classify a partially published pair as a failed recovery
+        // or race a worker with a synchronous retry on this same session.
+        const captures = [];
+        for (const [key, claim] of this.pendingCaptureKeys) {
+          if (claim.session === task.session) captures.push(this.pendingCaptureJobs.get(key));
+        }
+        if (captures.length) {
+          task.scheduled = true;
+          Promise.allSettled(captures).then(() => {
+            task.scheduled = false;
+            this.queueCaptureCatchup(task);
+          });
           return;
         }
         const latest = task.freezeSnapshot ? null : task.session.snapshotEvents?.();
@@ -6370,12 +6413,72 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  captureOne(session, event, access = {}) {
+  saveRawAsync(payload) {
+    return runShadowWorker(this, { ...payload, operation: "raw-capture" });
+  }
+
+  async captureQueuedRaw(claim, options, body) {
+    const { session, shadow, cap } = claim;
+    const id = options.toolCallId, key = this.rawKey(session, id);
+    // Never retry an ambiguous worker write on the host. The normal capture
+    // retry can verify a completed pair or report a first-write conflict.
+    const failed = { ok: false, toolCallId: id, reason: "unwritable", retryable: true };
+    let receipt;
+    try {
+      claim.writing = true;
+      receipt = await this.saveRawAsync({
+        shadow, cap, sessionKey: session.id || DEFAULT_KEY, body, ...options,
+      });
+    } catch (error) {
+      if (error?.code === "ESHADOWACCESS" || error?.code === "ESHADOWCLEANUP") noteShadowWarning(this.ctx?.logger, error);
+      else this.ctx?.logger?.warn?.("spine: raw backup not confirmed; retaining tool result");
+      failed.retryable = error?.code === "ESHADOWWORKER" || captureErrorRetryable(error);
+    }
+    if (!claim.current()) return;
+    const permanent = this.permanentRawRefusalFor(session, id);
+    if (permanent) return permanent;
+    const record = receipt?.record;
+    if (claim.conflict) {
+      return this.rememberCapture(session, id, { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false });
+    }
+    const file = join(sessionDir(shadow, session.id || DEFAULT_KEY), rawName(id));
+    if (record?.toolCallId === id && !shadowAccessFused()) {
+      if (record.ok === false) return this.rememberCapture(session, id, record);
+      if (record.ok === true && record.path === file && record.bytes === Buffer.byteLength(body) &&
+          record.sha256 === contentHash(body) && receipt.file?.size === record.bytes && receipt.meta?.size > 0 &&
+          isDeepStrictEqual(shadowFileStamp(file), receipt.file) &&
+          isDeepStrictEqual(shadowFileStamp(file + ".meta.json"), receipt.meta)) {
+        return this.rememberCapture(session, id, record);
+      }
+    }
+    this.rawSeen.set(key, failed);
+    return failed;
+  }
+
+  rememberCapture(session, id, record) {
+    if (record?.ok) {
+      this.noteTrustedRawIdentity(session, id, record);
+      if (!this.matchesTrustedRawIdentity(session, id, record)) {
+        const pathOnly = this.isPathOnlyTrustedMismatch(session, id, record);
+        record = { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: pathOnly };
+      }
+    }
+    const cached = record?.ok ? { ...record, aclVerified: true } : record;
+    if (cached?.ok) this.sessionBucket(session).unconfirmedRaw?.delete(id);
+    if (cached && !cached.ok && !cached.retryable) this.notePermanentRawRefusal(session, id, cached);
+    this.rawSeen.set(this.rawKey(session, id), cached);
+    return cached;
+  }
+
+  captureOne(session, event, access = {}, claim) {
     if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return null;
     const id = event?.data?.message?.toolCallId;
     if (!id) return null;
     const key = session?.id || DEFAULT_KEY;
     const mapKey = this.rawKey(session, id);
+    if (!claim && this.pendingCaptureKeys?.get(mapKey)?.writing) {
+      return { ok: false, reason: "unwritable", toolCallId: id, retryable: true };
+    }
     const text = messageText(event.data?.message);
     const configuredShadow = shadowDirectory();
     const configuredDir = sessionDir(configuredShadow, key);
@@ -6414,6 +6517,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return skipped;
     }
     const call = this.callIndex.get(session?.id || DEFAULT_KEY)?.get(id) || null;
+    const options = { toolCallId: id, turn: event.data?.turn, name: call?.name || "",
+      pathLabel: readResultLabel(call?.name, call?.filePath, event.data?.turn) };
+    // Existing prune markers require live Session provenance. Keep the direct
+    // synchronous API and that recovery path unchanged.
+    if (claim && !hasPruneMarker(text)) return this.captureQueuedRaw(claim, options, text);
     try {
       const shadow = shadowDirectory();
       ensureShadowDir(shadow, access);
@@ -6428,32 +6536,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const record = captureOwnedToolResult({
         dir,
         root: shadow,
-        toolCallId: id,
+        ...options,
         text,
-        turn: event.data?.turn,
-        name: call?.name || "",
-        pathLabel: readResultLabel(
-          call?.name,
-          call?.filePath,
-          event.data?.turn,
-        ),
         access,
         allowPruned: (existing) => pruneReplacementProvenance(session, event, existing),
       });
-      if (record?.ok) {
-        this.noteTrustedRawIdentity(session, id, record);
-        if (!this.matchesTrustedRawIdentity(session, id, record)) {
-          const pathOnly = this.isPathOnlyTrustedMismatch(session, id, record);
-          const refused = { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: pathOnly };
-          if (!pathOnly) this.notePermanentRawRefusal(session, id, refused);
-          this.rawSeen.set(mapKey, refused);
-          return refused;
-        }
-      }
-      const cached = record?.ok ? { ...record, aclVerified: true } : record;
-      if (cached && !cached.ok && !cached.retryable) this.notePermanentRawRefusal(session, id, cached);
-      this.rawSeen.set(mapKey, cached);
-      return cached;
+      return this.rememberCapture(session, id, record);
     } catch (error) {
       if (
         error?.code === "ESHADOWACCESS" ||
@@ -7317,8 +7405,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if ((this.inflightSessionSaves?.get(key) || 0) > 0) {
       throw new Error("spine: shadow save in progress; prune deferred");
     }
+    // The synchronous host guard cannot wait for a worker. A failed receipt
+    // must leave the original visible until an independent retry verifies it.
+    for (const claim of this.pendingCaptureKeys?.values() ?? []) if (claim.session === session) return;
     // Without local checkpoints the host owns pruning. Penro uses its own vault.
     if (this.sessionState?.get(key)?.enabled === false || !hybridSettings(this.liveConfig).localCut) return next();
+    const unconfirmed = this.sessionTables?.get(key)?.unconfirmedRaw;
+    if (unconfirmed?.size && this.surfaceToolIds(session).some(id =>
+      unconfirmed.has(id) && !this.rawSeen.get(this.rawKey(session, id))?.ok)) return;
     this.captureSession(session);
     const visibleIds = this.surfaceToolIds(session);
     const shadow = shadowDirectory();
