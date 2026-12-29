@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   acquireExclusiveClaimChain, recoverTimedOutShadowWorker, releaseExclusiveClaim, shadowRawPinBusBuffer,
-  attachShadowRawPinBus, registerLivePendingBackup,
+  attachShadowRawPinBus, registerLivePendingBackup, registerShadowParticipant,
   isLiveInProcessPendingBackup, registerActiveShadowWorkerOwner, unregisterActiveShadowWorkerOwner,
   appendDecision, CUTS_NAME, DECISIONS_NAME, flushDrainStats, MAINTENANCE_NAME, readCutStats, rotateShadow, withShadowRoot,
 } from "../shadow.js";
@@ -42,11 +42,211 @@ function fixture(t) {
   }
   const read = name => readFileSync(join(root, name), "utf8").trim().split("\n").map(JSON.parse);
   const append = options => appendDecision(root, { sid: "mine", phase: "step" }, options);
-  return { root, lock, recovered, plant, read, append };
+  const admit = (options = {}) => rotateShadow({ dir: root, sessionKey: "mine", cap, incomingBytes: 128, ...options });
+  return { root, lock, recovered, plant, read, append, admit };
 }
 
+test("#236 recovery protects only the matching uncertain or live pending file", t => {
+  const { plant, admit } = fixture(t);
+  const pending = plant("dead", dead, 128);
+  writeFileSync(pending + ".pending", "{");
+  const orphan = plant("dead", dead, cap, "cut-2-abcdef12.txt");
+  writeFileSync(orphan + ".pending", JSON.stringify({ v: 1, state: "orphan" }));
+  const unrelated = plant("dead", dead, cap, "cut-3-abcdef12.txt");
+  assert.ok(admit().ok);
+  for (const path of [pending, pending + ".pending"]) assert.ok(existsSync(path));
+  for (const path of [orphan, orphan + ".pending", unrelated]) assert.ok(!existsSync(path));
+});
+
+test("#236 recovery scans a retired directory a bounded number of times", t => {
+  const { root, plant, admit } = fixture(t);
+  for (let i = 0; i < 96; i++) plant("many", dead, 128, "cut-" + i + "-abcdef12.txt");
+  const read = fs.readdirSync;
+  let scans = 0;
+  const mock = t.mock.method(fs, "readdirSync", (dir, ...rest) => {
+    if (dir === join(root, "many")) scans++;
+    return read(dir, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(result.ok && result.deleted > 60);
+    assert.ok(scans > 0 && scans < 10, String(scans));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const [count, raw] of [[16], [32], [64], [128], [32, true]]) {
+  test(`#236 recovery verifies dead participants linearly across ${count} ${raw ? "raw" : "cut"} unlinks`, t => {
+    const { root, plant, admit } = fixture(t);
+    const dir = join(root, "retired");
+    const prefix = join(dir, ".spine-participant-");
+    for (let i = 1; i <= count; i++) {
+      const name = raw ? `raw-${String(i).padStart(16, "0")}.txt` : `cut-${i}-abcdef12.txt`;
+      plant("retired", dead, cap, name);
+      writeFileSync(prefix + (dead - i), "");
+    }
+    let inspections = 0, probes = 0;
+    const stat = fs.lstatSync;
+    const mock = t.mock.method(fs, "lstatSync", (path, ...args) => {
+      if (typeof path === "string" && path.startsWith(prefix)) inspections++;
+      return stat(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = admit({ alive(pid) {
+        if (pid < dead && pid >= dead - count) probes++;
+        return false;
+      } });
+      assert.equal(result.deleted, count);
+      t.diagnostic(`${count} participants: ${inspections} identity checks, ${probes} liveness probes`);
+      for (const checks of [inspections, probes]) assert.ok(checks >= count && checks <= 3 * count, String(checks));
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+for (const count of [16, 32, 64, 128]) {
+  test(`#236 recovery keeps participant probes linear across ${count} metadata EBUSY failures`, t => {
+    const { root, plant, admit } = fixture(t);
+    const dir = join(root, "retired");
+    const files = [];
+    for (let i = 1; i <= count; i++) {
+      const file = plant("retired", dead, cap, `raw-${String(i).padStart(16, "0")}.txt`);
+      writeFileSync(file + ".meta.json", "{}");
+      registerShadowParticipant(dir, dead - i);
+      files.push(file);
+    }
+    let busy = 0, probes = 0;
+    const result = admit({
+      alive(pid) {
+        if (pid < dead && pid >= dead - count) probes++;
+        return false;
+      },
+      unlink(path) {
+        if (path.endsWith(".meta.json")) {
+          busy++;
+          throw Object.assign(Error("busy"), { code: "EBUSY" });
+        }
+        fs.unlinkSync(path);
+      },
+    });
+    assert.ok(result.ok);
+    assert.equal(result.deleted, count);
+    assert.equal(busy, count);
+    assert.ok(files.every(file => !existsSync(file) && existsSync(file + ".meta.json")));
+    t.diagnostic(`${count} busy sidecars: ${probes} liveness probes`);
+    assert.ok(probes >= count && probes <= 2 * count, String(probes));
+  });
+}
+
+for (const raw of [false, true]) test(`#236 direct registration during native ${raw ? "raw" : "cut"} unlink with constant directory size and nlink`, t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap,
+    raw ? `raw-${String(i).padStart(16, "0")}.txt` : `cut-${i}-abcdef12.txt`));
+  if (raw) for (const file of files) writeFileSync(file + ".meta.json", "{}");
+  if (raw) writeFileSync(join(dir, ".spine-participant-" + (dead - 1)), "");
+  const stat = fs.lstatSync;
+  let joined = false;
+  // Leave unlinkSync native. Join between the syscall and its first directory snapshot.
+  const mock = t.mock.method(fs, "lstatSync", (path, ...args) => {
+    if (path !== dir || !args[0]?.bigint) return stat(path, ...args);
+    if (!joined && files.some(file => !existsSync(file))) {
+      joined = true;
+      if (raw) writeFileSync(join(dir, ".spine-participant-" + process.pid), "");
+      else registerShadowParticipant(dir);
+    }
+    return Object.assign(stat(path, ...args), { size: 4096n, nlink: 2n });
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(joined);
+    assert.equal(result.deleted, 1);
+    assert.equal(result.ok, false);
+    assert.equal(files.filter(file => existsSync(file)).length, 2);
+    if (raw) assert.ok(files.every(file => existsSync(file + ".meta.json")));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("#236 metadata EBUSY cannot preserve a proof after a participant joins", t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap, `raw-${String(i).padStart(16, "0")}.txt`));
+  for (const file of files) writeFileSync(file + ".meta.json", "{}");
+  const result = admit({ unlink(path) {
+    if (!path.endsWith(".meta.json")) return fs.unlinkSync(path);
+    registerShadowParticipant(dir);
+    throw Object.assign(Error("busy"), { code: "EBUSY" });
+  } });
+  assert.equal(result.deleted, 1);
+  assert.equal(result.ok, false);
+  assert.equal(files.filter(file => existsSync(file)).length, 2);
+});
+
+test("#236 recovery rejects a participant snapshot that changes during liveness checks", t => {
+  const { root, plant, admit } = fixture(t);
+  const file = plant("retired", dead, cap);
+  const prefix = join(root, "retired", ".spine-participant-");
+  writeFileSync(prefix + (dead - 1), "");
+  let probes = 0;
+  const result = admit({ alive(pid) {
+    // The first probe is discovery. Race the indexed check under the claim.
+    if (pid === dead - 1 && ++probes === 2) writeFileSync(prefix + process.pid, "");
+    return false;
+  } });
+  assert.ok(probes >= 2);
+  assert.equal(result.deleted, 0);
+  assert.ok(existsSync(file));
+});
+
+test("#236 recovery notices a live participant joining during the first unlink", t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap, `cut-${i}-abcdef12.txt`));
+  writeFileSync(join(dir, ".spine-participant-" + (dead - 1)), "");
+  const unlink = fs.unlinkSync;
+  let joined = false;
+  const mock = t.mock.method(fs, "unlinkSync", path => {
+    unlink(path);
+    if (!joined && files.includes(path)) {
+      joined = true;
+      writeFileSync(join(dir, ".spine-participant-" + process.pid), "");
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(joined);
+    assert.equal(result.deleted, 1);
+    assert.equal(result.ok, false);
+    assert.equal(files.filter(path => existsSync(path)).length, 2);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const busy of [false, true]) test("#236 append EIO records only a bounded diagnostic, lock busy " + busy, t => {
+  const { root, append, read } = fixture(t);
+  assert.ok(append());
+  if (busy) writeFileSync(join(root, "spine-stats.lock"), String(process.pid));
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (path, ...rest) => {
+    if (path === join(root, DECISIONS_NAME)) throw Object.assign(Error("private disk path"), { code: "EIO" });
+    return open(path, ...rest);
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 3; i++) assert.equal(appendDecision(root, { body: "private record" }), false);
+    const entries = busy ? warn.mock.calls.map(c => c.arguments) : read(MAINTENANCE_NAME);
+    assert.equal(entries.length, 1);
+    const text = JSON.stringify(entries);
+    assert.match(text, /decision-append/);
+    assert.match(text, /EIO/);
+    assert.doesNotMatch(text, /private|spine-236-/);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("#236 recovered fence reclaims only retired siblings and the decisions ledger resumes", t => {
-  const { root, lock, recovered, plant, read, append } = fixture(t);
+  const { root, lock, recovered, plant, read, append, admit } = fixture(t);
   const retired = plant("retired", dead, cap);
   const keep = [plant("mine", dead, 128), plant("live", process.pid, 128),
     plant("missing", null, 128), plant("unknown", "invalid", 128), plant("pinned", dead, 128)];
@@ -56,7 +256,9 @@ test("#236 recovered fence reclaims only retired siblings and the decisions ledg
     writeFileSync(file + ".pending", marker);
     keep.push(file, file + ".pending");
   }
-  assert.equal(append({ protectPaths: [keep[4]] }), true);
+  assert.equal(append(), true);
+  assert.ok(existsSync(retired), "telemetry never evicts an archive");
+  assert.equal(admit({ protectPaths: [keep[4]] }).ok, true);
   assert.equal(existsSync(retired), false);
   flushDrainStats(root, [{ kind: "cut", saved: 125, afterPrefix: 5 }], { sid: "mine" });
   assert.equal(read(CUTS_NAME)[0].saved, 125);
@@ -68,28 +270,26 @@ test("#236 recovered fence reclaims only retired siblings and the decisions ledg
   assert.equal(existsSync(join(root, MAINTENANCE_NAME)), false);
 });
 
-test("#236 a genuinely full recovered root reports a bounded diagnostic and retries", t => {
-  const { root, plant, read, append } = fixture(t);
+test("#236 a full recovered archive still records decisions and retries backup admission", t => {
+  const { root, plant, read, append, admit } = fixture(t);
   const file = plant("live", process.pid, cap + 7);
-  for (let i = 0; i < 4; i++) assert.equal(append(), false);
-  const rows = read(MAINTENANCE_NAME);
-  assert.equal(rows.length, 1);
-  const [row] = rows;
-  assert.equal(row.event, "decision-write-blocked");
-  assert.equal(row.reason, "capacity");
-  assert.equal(row.sharedOverlap, true);
-  assert.equal(row.used, cap + 7);
-  assert.equal(row.cap, cap);
-  assert.equal(row.oversize, false);
-  assert.ok(row.incomingBytes > 0);
+  for (let i = 0; i < 4; i++) assert.equal(append(), true);
+  const refused = admit();
+  assert.equal(refused.ok, false);
+  assert.equal(refused.used, cap + 7);
+  assert.equal(refused.cap, cap);
+  assert.equal(refused.deleted, 0);
   assert.equal(existsSync(file), true);
+  assert.equal(existsSync(join(root, MAINTENANCE_NAME)), false);
   writeFileSync(join(root, "live", "owner"), String(dead));
+  assert.equal(admit().ok, true);
+  assert.equal(existsSync(file), false);
   assert.equal(append(), true);
-  assert.equal(read(DECISIONS_NAME).length, 1);
+  assert.equal(read(DECISIONS_NAME).length, 5);
 });
 
 test("#236 a concurrent process cannot publish during reclaimed-session selection", t => {
-  const { root, plant, append } = fixture(t);
+  const { root, plant, admit } = fixture(t);
   const file = plant("retired", dead, cap);
   const child = `
     import { withShadowRoot } from ${JSON.stringify(new URL("../shadow.js", import.meta.url))};
@@ -103,24 +303,24 @@ test("#236 a concurrent process cannot publish during reclaimed-session selectio
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(file));
   });
-  assert.equal(append(), true);
+  assert.equal(admit().ok, true);
   assert.ok(!existsSync(file));
 });
 
 test("#236 a dead recovery claimant cannot strand the next generation", t => {
-  const { root, plant, append } = fixture(t);
+  const { root, plant, admit } = fixture(t);
   const old = join(root, ".spine-rotation.claim-rotation");
   const record = dead + ":" + "a".repeat(48) + "\n";
   writeFileSync(old, record);
   const raw = plant("retired", dead, cap, "raw-1234567890abcdef.txt");
-  assert.equal(append(), true);
+  assert.equal(admit().ok, true);
   assert.equal(existsSync(raw), false);
   assert.equal(readFileSync(old, "utf8"), record);
 });
 
 for (const change of ["revival", "replacement", "pending", "unknown"]) {
   test("#236 reject " + change + " between discovery and reclamation", t => {
-    const { root, plant, append } = fixture(t);
+    const { root, plant, admit } = fixture(t);
     const file = plant("retired", dead, cap);
     let probes = 0;
     const alive = () => {
@@ -132,25 +332,33 @@ for (const change of ["revival", "replacement", "pending", "unknown"]) {
       }
       return false;
     };
-    assert.equal(append({ rotationIO: { alive } }), false);
+    assert.equal(admit({ alive }).ok, false);
     assert.ok(probes >= 3);
     assert.ok(existsSync(file));
     if (change === "pending") assert.ok(existsSync(file + ".pending"));
   });
 }
 
-test("#236 oversize and incomplete scans report a reason without logging decision content", t => {
-  const { root, append, read } = fixture(t);
+test("#236 log admission and incomplete archive scans are independent and diagnostics omit content", t => {
+  const { root, append, read, admit } = fixture(t);
   const legacy = join(root, "cut-2-abcdef12.txt");
   writeFileSync(legacy, "legacy");
   const secret = "private".repeat(cap);
-  assert.equal(appendDecision(root, { sid: "mine", secret }), false);
+  for (let i = 0; i < 4; i++) assert.equal(appendDecision(root, { sid: "mine", secret }, { logCap: cap }), false);
+  const [row] = read(MAINTENANCE_NAME);
+  assert.equal(row.event, "decision-write-blocked");
+  assert.equal(row.cap, cap);
+  assert.ok(row.incomingBytes > cap);
   assert.equal(readFileSync(legacy, "utf8"), "legacy");
   assert.ok(!readFileSync(join(root, MAINTENANCE_NAME), "utf8").includes("private"));
   assert.equal(append(), true);
-  assert.equal(append({ rotationIO: { readdir() { throw Error("EIO"); } } }), false);
-  assert.deepEqual(read(MAINTENANCE_NAME).map(r => [r.reason, r.oversize]),
-    [["oversize", true], ["scan-incomplete", false]]);
+  const scan = admit({ readdir() { throw Error("EIO"); } });
+  assert.equal(scan.ok, false);
+  assert.equal(scan.reason, "scan-incomplete");
+  assert.equal(scan.deleted, 0);
+  assert.equal(readFileSync(legacy, "utf8"), "legacy");
+  assert.deepEqual(read(MAINTENANCE_NAME).map(r => [r.result, r.reason, r.oversize]),
+    [["blocked", "oversize", true], ["resumed", undefined, undefined]]);
 });
 
 test("#236 an active recovery claim blocks rotation and reports unknown usage", t => {
