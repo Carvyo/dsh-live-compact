@@ -12,6 +12,7 @@ import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./p
 import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
 import { paused } from "./penro-controls.js";
+import { configuredUsageApi, matchesUsageApi, usageApi } from "./penro-route.js";
 import { hybridSettings } from "./settings.js";
 import {
   PolicyController,
@@ -357,6 +358,7 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   const request = matches(header) ? header : {};
   const current = matches(context) ? context : {};
   const defaults = matches(agent.options) ? agent.options : undefined;
+  const api = usageApi(options) ?? usageApi(request) ?? usageApi(current) ?? usageApi(defaults);
   const window = options.contextWindow ?? current.contextWindow ?? request.contextWindow ??
     defaults?.contextWindow ?? state.contextWindow ?? 200000;
   // Basic reserves zero for an omitted cap. Keep the defensive estimate
@@ -376,7 +378,7 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   const regime = resolveBillingRegime({
     ...route, cost, explicitRates, billingMode: settings.billingMode,
   }, [routing, options, request, current, defaults]);
-  return { ...route, window, usableWindow, regime, cost, explicitRates };
+  return { ...route, api, window, usableWindow, regime, cost, explicitRates };
 }
 
 export class PenroSessionController {
@@ -431,13 +433,23 @@ export class PenroSessionController {
     }
     this.configureOptions = Object.fromEntries(["model", "contextWindow", "maxTokens", "reserveTokens", "cacheWriteMultiplier", "priceRates", "cost", "transport"]
       .filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
+    const preparedApi = usageApi(options);
+    if (preparedApi) this.configureOptions.api = preparedApi;
     // Preserve the local hint on preset refresh without retaining a URL or its credentials.
     if (options.engine === "local" || [options.baseURL, options.baseUrl, options.endpoint, options.url].some(isLocalEndpointUrl))
       this.configureOptions.transport = "local";
     const settings = hybridSettings(this.engine.liveConfig);
     const preset = resolvePreset(this.state.preset ?? settings.penroPreset ?? "latest");
-    const { provider, model, window, usableWindow, regime, cost, explicitRates } =
+    const { provider, model, api, window, usableWindow, regime, cost, explicitRates } =
       penroContext(this.engine, agent, this.state, options, settings);
+    // Invalidate the previous binding on a protocol switch so the usual
+    // route change retires its feedback, baseline and grant. The bridge
+    // lock itself still spans all protocols for this provider and model.
+    const protocol = api ?? configuredUsageApi(this.engine, provider, model);
+    if (this.usageApi !== protocol) {
+      this.usageApi = protocol;
+      this.routeKey = undefined;
+    }
     const routeKey = routeKeyOf(provider, model);
     if (this.contextWindow !== window || this.policy?.cfg.usableWindow !== usableWindow) this.revokeGrant();
     this.contextWindow = window;
@@ -837,7 +849,7 @@ export class PenroSessionController {
     const source = event.data.message?.source;
     const usageRoute = source ? routeKeyOf(source.provider, source.model)
       : event.seq == null && !event.data.message && this.implicitUsageRoute;
-    const u = usageRoute === this.routeKey ? event.data.usage : undefined;
+    const u = usageRoute === this.routeKey && matchesUsageApi(this.usageApi, source) ? event.data.usage : undefined;
     this.lastOutputTokens = Number.isFinite(u?.outputTokens) && u.outputTokens > 0
       ? Math.round(u.outputTokens) : undefined;
     if (this.grant && this.requestGeneration !== session?.surface?.contentGeneration) this.onSurfaceChanged();

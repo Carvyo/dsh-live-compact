@@ -66,6 +66,23 @@ function adapter(route) {
   return route?.api ?? route?.adapter?.id ?? route?.adapter ?? route?.apiType;
 }
 
+// A prepared call may omit the protocol even when its provider profile
+// declares one. Keep only the protocol name, never the adapter or its URL.
+export function usageApi(route) {
+  const raw = adapter(route);
+  if (!present(raw)) return;
+  const api = raw.trim().toLowerCase();
+  if (/^[a-z0-9][a-z0-9._-]*$/.test(api)) return api;
+}
+
+export function configuredUsageApi(engine, provider, model) {
+  return usageApi({ api: configuredAdapter(engine, provider, model) });
+}
+
+export function matchesUsageApi(api, source) {
+  return !api || [source, source?.replayState?.response].every(route => (usageApi(route) ?? api) === api);
+}
+
 function configuredAdapter(engine, provider, model) {
   for (const layer of engine.providerLayers?.() ?? []) {
     for (const config of [layer.override, layer.inherited]) {

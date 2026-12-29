@@ -466,6 +466,82 @@ test("uncached escalation counts only large prompts on the active unlisted route
     { regime: "unlisted_cloud", uncachedObserved: true }).lambda, 1);
 });
 
+test("a configured API switch isolates pressure and cache feedback for the same provider and model", async t => {
+  const { createAssistantMessage } = await import("@deepseek-ai/dsh-llm");
+  const x = await setup(t, { billingMode: "metered", localCut: false });
+  const { provider, model } = cloud;
+  Object.assign(x.agent.options, { provider, model });
+  const a = "openai-completions", b = "google-generative-ai";
+  let api = a;
+  const store = x.ctx.sessions;
+  const attached = typeof store.enter === "function" && typeof store.announce === "function";
+  if (attached) {
+    store.enter(x.session);
+    store.announce(x.session);
+  }
+  // The prepared config names only the provider and model. The pi-ai profile
+  // declares its protocol, and the committed reply carries it in replayState.
+  x.ctx.provide("configEditor", { configuration: () => [{ override: { providers: { [provider]: { api } } } }] });
+  const status = () => {
+    const c = x.controller();
+    return [c.policy.settings.lambda, c.observedRequests, c.consecutiveUncachedRequests, c.latest];
+  };
+  const round = (protocol, read = 0) => {
+    x.begin();
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    x.notice({ messages: x.session.deriveMessages() });
+    const before = status();
+    const source = { provider, model };
+    if (protocol) source.replayState = {
+      response: { kind: "pi-ai", version: 2, provider, model, api: protocol }, blocks: [{ type: "text" }],
+    };
+    const message = createAssistantMessage({ source, content: [{ type: "text", text: "ok" }] });
+    const usage = { inputTokens: 8000, outputTokens: 100, cacheReadTokens: read };
+    const event = x.append("assistant/message", { ...pair, message, usage, stream: [] }, { surfaceOp: "append" });
+    if (!attached) x.ctx.emit("session/event", x.session, event);
+    x.append("step/end", pair);
+    x.end();
+    return before;
+  };
+  round(a);
+  round(a);
+  assert.deepEqual(status(), [2, 2, 2, 8000]);
+  api = b;
+  assert.deepEqual(round(b), [2, 0, 0, 0]);
+  assert.deepEqual(status(), [2, 1, 1, 8000]);
+  round(a, 512); // old API cannot change the new route's pressure or streak
+  assert.deepEqual(status(), [2, 1, 1, 8000]);
+  assert.equal(x.controller().observedCacheRead, 0);
+  assert.equal(x.controller().lastOutputTokens, undefined);
+  round(b);
+  round(b);
+  assert.deepEqual(status(), [3, 3, 3, 8000]);
+  api = a;
+  round(a);
+  assert.deepEqual(status(), [2, 1, 1, 8000]);
+  round(undefined, 512); // a legacy source may carry no protocol
+  assert.deepEqual(status(), [2, 2, 0, 8512]);
+});
+
+test("prepared API names survive preset refresh and reject a conflicting direct or replay API", async () => {
+  const { default: Engine } = await host(true);
+  const { controller: c, agent } = firstRequest(Engine, defaults, { ...cloud, api: " OpenAI-Completions " });
+  const observe = (source) => c.observe({ type: "assistant/message", data: {
+    usage: { inputTokens: 8000, cacheReadTokens: 0 }, message: { source: { ...cloud, ...source }, content: [] },
+  } }, agent.session);
+  observe({ api: "openai-completions" });
+  c.refreshPreset(agent);
+  observe({ adapter: { id: "google-generative-ai" } });
+  observe({ api: "openai-completions", replayState: { response: { api: "google-generative-ai" } } });
+  assert.equal(c.observedRequests, 1);
+  c.configure(agent, { ...cloud, apiType: "google-generative-ai" });
+  assert.equal(c.latest, 0);
+  assert.equal(c.observedRequests, 0);
+  observe({ api: "google-generative-ai" });
+  assert.equal(c.observedRequests, 1);
+});
+
 test("known price cards match explicit policy decisions and retain the 272K cliff", () => {
   for (const [model, rates] of [
     ["deepseek-v4.1-flash", [0.15, 0.003, 0.6]], ["claude-sonnet-4-6", [3, 0.3, 15]],
