@@ -110,6 +110,42 @@ test("#240 a late system update requires a fresh grant for earlier work", async 
   assert.ok(x.controller().grant?.spans.has(id), "a fresh notice may authorize the earlier work again");
 });
 
+for (const changed of [false, true]) test(`#240 urgent find retry with ${changed ? "updated" : "unchanged"} system instructions`, async t => {
+  const x = await setup(t, { localCut: false });
+  beginWithSystem(x);
+  x.round("first", sourceText("early evidence"));
+  x.end();
+  x.begin("Continue");
+  x.notice(urgent);
+  const c = x.controller(), original = c.grant;
+  const [id] = original.spans.keys();
+  const search = outerCall(x);
+  const found = await x.context({ action: "find", queries: ["early evidence"] }, search.exec);
+  assert.equal(found.matches[0].id, id);
+  search.finish();
+
+  // The next step admits section changes before requesting the model stream.
+  const at = x.nextStep();
+  x.append("step/start", at);
+  if (changed) x.append("system/message", { ...at, message: createSystemMessage("Updated SDK instructions") },
+    { surfaceOp: "append" });
+  assert.equal(x.notice(urgent).messages.length, 0);
+  x.append("step/end", at);
+  const outer = outerCall(x);
+  const fold = () => x.context({ action: "fold", changes: [{ start_id: id, text: "Done" }] }, outer.exec);
+  if (changed) {
+    assert.equal(c.grant, null);
+    const before = [...x.session.surface.nodes];
+    await assert.rejects(fold(), /No current fold notice/);
+    assert.deepEqual(x.session.surface.nodes, before);
+  } else {
+    assert.equal(c.grant.retry, true);
+    assert.deepEqual(c.grant.spans, original.spans);
+    assert.equal((await fold()).folded.length, 1);
+  }
+  outer.finish();
+});
+
 test("#240 trailing SDK updates keep one completed range without bypassing reasoning protection", async t => {
   const x = await setup(t);
   beginWithSystem(x);

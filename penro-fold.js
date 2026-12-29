@@ -224,6 +224,11 @@ function successfulSearch(session, work, innerId) {
     events.every(({ data }) => settled.has(data.subCallId ?? data.callId));
 }
 
+// Appending a system section need not bump the replacement generation.
+function hasNewInstructions(session, grant) {
+  return session.surface.nodes.some(seq => seq >= grant.end && session.eventAt(seq).type === "system/message");
+}
+
 function ptcOnly(engine, agent, schemas) {
   try {
     const tools = engine.hostService("tools");
@@ -968,7 +973,8 @@ export class PenroSessionController {
       this.revokeGrant();
       return;
     }
-    const retry = !!(prior && work && work.start === prior.retryStep &&
+    // Check the original cutoff before offer() can move it past a system update.
+    const retry = !!(prior && work && work.start === prior.retryStep && !hasNewInstructions(session, prior) &&
       (!prior.searchId || successfulSearch(session, work, prior.searchId)));
     let repeat;
     if ((prior || this.invitation) && work) {
@@ -1190,10 +1196,7 @@ export class PenroSessionController {
       return page;
     }
     if (this.grant && this.requestGeneration !== session.surface.contentGeneration) this.onSurfaceChanged();
-    // A grant cannot outlive instructions appended after its notice, even
-    // on hosts where an append does not bump the replacement generation.
-    if (this.grant && session.surface.nodes.some(seq => seq >= this.grant.end &&
-        session.eventAt(seq).type === "system/message")) this.invalidateGrant();
+    if (this.grant && hasNewInstructions(session, this.grant)) this.invalidateGrant();
     if (action === "find") {
       if (hasChanges) throw Error("For find, send queries only. Remove changes and retry find.");
       const queries = hasQueries && snapshotArray(args.queries, 8);
