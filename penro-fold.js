@@ -122,11 +122,14 @@ function groupsOf(controller, session, measurement = controller.measure(session)
   const prices = new Map(measurement.nodes.map((n) => [n.seq, n.tokens]));
   const updates = pairing.visibleTodoUpdates(session, nodes);
   const lastTodo = updates[0]?.open ? nodes[updates[0].index] : undefined;
-  const systemBoundary = nodes.findLastIndex((seq) => session.eventAt(seq).type === "system/message");
+  // A system update separates ranges. Earlier settled groups still have
+  // their own intact tool pairs and can be priced and folded independently.
+  let barrierBefore = false;
   for (let i = 0; i < nodes.length; ) {
     const start = nodes[i];
     const e = session.eventAt(start);
     if (!["assistant/message", "tool/result", "user/message"].includes(e.type)) {
+      barrierBefore = true;
       i++;
       continue;
     }
@@ -145,6 +148,7 @@ function groupsOf(controller, session, measurement = controller.measure(session)
     const tokens = seqs.reduce((n, seq, j) => n + (prices.get(seq) ?? meter.estimateMessage(messages[j])), 0);
     const group = {
       start,
+      barrierBefore,
       end: nodes[i++],
       id: groupId(kind, start),
       kind,
@@ -156,7 +160,8 @@ function groupsOf(controller, session, measurement = controller.measure(session)
       tool: calls(message).length > 0,
     };
     if (kind === "user") group.genuineUser = pairing.genuineUser ? pairing.genuineUser(session, start) : true;
-    if (i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
+    if (seqs.includes(lastTodo)) group.complete = false;
+    barrierBefore = false;
     result.push(group);
   }
   return result;
@@ -169,7 +174,7 @@ function foldRanges(groups, include) {
   for (const g of groups) {
     if (!g.complete || g.kind === "user" || !include(g)) {
       range = undefined;
-    } else if (range?.last.kind === g.kind) {
+    } else if (!g.barrierBefore && range?.last.kind === g.kind) {
       range.groups.push(g);
       range.last = g;
       range.tokens += g.tokens;
@@ -1084,6 +1089,10 @@ export class PenroSessionController {
       return page;
     }
     if (this.grant && this.requestGeneration !== session.surface.contentGeneration) this.onSurfaceChanged();
+    // A grant cannot outlive instructions appended after its notice, even
+    // on hosts where an append does not bump the replacement generation.
+    if (this.grant && session.surface.nodes.some(seq => seq >= this.grant.end &&
+        session.eventAt(seq).type === "system/message")) this.invalidateGrant();
     if (args.action === "find") {
       const groups = groupsOf(this, session);
       if (
