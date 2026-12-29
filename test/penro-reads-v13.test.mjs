@@ -510,10 +510,10 @@ test("latest: pagination has the same economic decision as a single read", async
   const c = x.controller();
   const target = "fold:ab43e782-d37c-4df6-a37a-e86db54479e9";
   archive(x.engine, x.agent, target, "one\ntwo\nthree\nfour", { catalog: "index" });
-  const nodes = [{ id: "a", kind: "work", tokens: 5500, complete: true },
+  const nodes = [{ id: "a", kind: "work", tokens: 15000, complete: true },
     { id: "u", kind: "user", tokens: 100, complete: true }];
-  async function firstNotice(limit, preset = "latest", pressure = 30000) {
-    c.policy = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset });
+  async function firstNotice(limit, preset = "latest", pressure = 45000) {
+    c.policy = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], explicitPriceRates: true, lambda: 2, preset });
     c.observe({ type: "turn/start" }, x.session);
     if (limit) {
       const lines = [];

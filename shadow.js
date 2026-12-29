@@ -3410,7 +3410,7 @@ export function readCutStats(dir) {
   try {
     const parsed = JSON.parse(readFileSync(join(dir, STATS_NAME), "utf8"));
     return {
-      ...Object.fromEntries(["ingressOffloadCount","ingressSavedTokens","stageFoldCount","recallCount"]
+      ...Object.fromEntries(["ingressOffloadCount","ingressSavedTokens","stageFoldCount","foldCallCount","recallCount"]
         .filter(k => Number.isSafeInteger(parsed[k]) && parsed[k] > 0).map(k => [k, parsed[k]])),
       cuts: Number(parsed.cuts) || 0,
       savedTokens: Number(parsed.savedTokens) || 0,
@@ -3808,9 +3808,10 @@ export function flushDrainStats(dir, notes, meta = {}) {
   return charged;
 }
 
-export function recordHybridStats(dir, field, saved) {
+export function recordHybridStats(dir, field, saved, foldCall = false) {
   return withCutStatsLock(dir, () => {
     const prev = readCutStats(dir);
+    if (foldCall) prev.foldCallCount = (prev.foldCallCount ?? 0) + 1;
     return writeCutStats(dir, { ...prev, [field]: (prev[field] ?? 0) + 1,
       ingressSavedTokens: (prev.ingressSavedTokens ?? 0) + saved, updatedAt: new Date().toISOString() });
   });

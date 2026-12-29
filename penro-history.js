@@ -6,7 +6,7 @@ import { backgroundJobReceipt } from "./plan.js";
 
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "cutSavedTokens",
-  "stageFoldCount", "foldSavedTokens", "nativeCompactions", "cacheReads", "promptTokens"];
+  "stageFoldCount", "foldCallCount", "foldSavedTokens", "nativeCompactions", "cacheReads", "promptTokens"];
 
 // Several compaction engines can maintain one live Session. Only the writer
 // sees the commit, while the status route may belong to another engine.
@@ -325,6 +325,7 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
   // event can be interleaved in the log. Corrections do not save tokens.
   if (fold && op === "append" && refs.length >= 3 && lastTool != null && refs[1] === lastTool) {
     stats.stageFoldCount++;
+    stats.foldCallCount++;
     return;
   }
   const kind = replacementKind(event, previous);
@@ -340,7 +341,7 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
       const change = price.shadowedTokenCount - card;
       if (fold) return change;
       stats.cutSavedTokens += Math.max(0, change);
-    }
+    } else if (fold) return 0;
   } else if (kind === "native") {
     stats.nativeCompactions++;
     stats.afterCompact = { state: "pending" };
@@ -381,6 +382,7 @@ async function summarize(session, end, meter, classify) {
       const change = checkpoint(stats, event, previous, lastTool, estimate);
       if (change !== undefined) {
         if (lastFoldSeq !== seq - 2) {
+          stats.foldCallCount++;
           stats.foldSavedTokens += Math.max(0, foldNet);
           foldNet = 0;
         }

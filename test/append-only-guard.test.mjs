@@ -339,7 +339,7 @@ test("prepared request protects a delayed commit before its durable header catch
 });
 
 const responses = { provider: "magpie-responses", model: "project/gpt-6.3" };
-const replayConfig = { appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
+const replayConfig = { bigGate: 100000, appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
 
 async function replayFixture(t, config = replayConfig) {
   const x = await setup(t, config);

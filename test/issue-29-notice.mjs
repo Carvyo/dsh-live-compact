@@ -136,6 +136,8 @@ for (const engineKind of ["local", "cloud"]) {
 
   test(`${engineKind}: a real user message still stops host-notice expansion`, async (t) => {
     const x = setup(t, { engineKind, notice: { source: { kind: "time-context" } }, after: true });
+    // The cross-user fallback is only available inside the pressure band.
+    x.engine.liveConfig = { ...x.engine.liveConfig, penroUsableWindow: x.f.measure().totalTokens + 2000 };
     await x.engine.finishTurn(x.agent);
     assert.equal(x.f.summaries().length, engineKind === "cloud" ? 1 : 0, x.h.warnings.join("\n"));
     if (engineKind === "cloud") {
@@ -352,6 +354,8 @@ for (const engineKind of ["local", "cloud"]) {
 
   test(`${engineKind}: a newer genuine user stays intact; cloud's older same-turn span remains allowed`, async (t) => {
     const x = setup(t, { engineKind, after: true });
+    // The cross-user fallback is only available inside the pressure band.
+    x.engine.liveConfig = { ...x.engine.liveConfig, penroUsableWindow: x.f.measure().totalTokens + 2000 };
     await x.engine.finishTurn(x.agent);
     assert.equal(x.tickets.length, engineKind === "cloud" ? 1 : 0);
     assert.equal(x.f.summaries().length, engineKind === "cloud" ? 1 : 0);
@@ -363,10 +367,11 @@ for (const engineKind of ["local", "cloud"]) {
   });
 
   test(`${engineKind}: existing earlier-user pointer exception is not broadened`, async (t) => {
-    for (const after of [false, true]) {
+    for (const [after, pressure] of [[false, true], [true, true], [true, false]]) {
       const x = setup(t, { engineKind, mode: "pointer", notice: { source: { kind: "user" } }, after });
+      if (pressure) x.engine.liveConfig = { ...x.engine.liveConfig, penroUsableWindow: x.f.measure().totalTokens + 2000 };
       await x.engine.finishTurn(x.agent);
-      assert.equal(x.f.summaries().length, engineKind === "cloud" && after ? 1 : 0);
+      assert.equal(x.f.summaries().length, engineKind === "cloud" && after && pressure ? 1 : 0);
       assertUnchanged(x);
       if (x.f.summaries().length) {
         assert.deepEqual(x.f.summaries()[0].data.shadowedSeqs, x.target);

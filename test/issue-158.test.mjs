@@ -59,6 +59,9 @@ test("#158 a synthetic read identifies the bridge early, preserving L1 and L2", 
   const result = await x.tools.ctx.waterfall("tools/post-execute", exec,
     { content: [{ type: "text", text: "large payload\n".repeat(18000) }] }, () => ({ kind: "accept" }));
   assert.match(result.content[0].text, /shadow:ingress:agy-mcp-log/);
+  // The initial 3K route forced an L3 invitation. Give L2 a real budget
+  // on the next request, preserving the bridge identity.
+  assert.deepEqual(x.notice({ ...route, contextWindow: 160000 }).messages, []);
   for (let i = 0; i < 13; i++) x.round("follow-up" + i);
   x.end();
   x.capture();

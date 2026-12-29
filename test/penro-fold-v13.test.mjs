@@ -158,7 +158,7 @@ test("v13: an urgent work-only notice supersedes a prior fold-only grant", async
   addSummary(x, sourceText("new"));
   user("second request");
   const fresh = new PenroSessionController(x.engine, resumed.state, resumed.pairing);
-  const options = { contextWindow: Math.floor(x.meter.measure(x.session).totalTokens / 0.85) };
+  const options = { contextWindow: x.meter.measure(x.session).totalTokens + 4096, maxTokens: 4096 };
   const expected = fresh.notice(x.agent, options);
   const actual = resumed.notice(x.agent, options);
   for (const controller of [fresh, resumed]) {

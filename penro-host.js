@@ -3,7 +3,7 @@
 import { agentLoopMarkers } from "./adapter.js";
 import { compactPrefixMessages } from "./compact-prefix.js";
 import { confirmedPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
-import { opaquePrefixMessage, prefixRoute } from "./penro-route.js";
+import { continuation as continuing, opaquePrefixMessage, prefixRoute } from "./penro-route.js";
 import { hybridSettings, routeSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
@@ -124,7 +124,7 @@ function register(tools, engines, pairing) {
     name: "live_compact_context",
     host: "independent",
     description:
-      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'official:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
+      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'official:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes, subject to the notice limit) ONLY when a <live_compact_notice> is present. Send queries only for find and changes only for fold or replace. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
     parameters,
     isConcurrencySafe: () => false,
     output: { schema: { type: "string" }, render: (_args, text) => [{ type: "text", text }] },
@@ -134,15 +134,16 @@ function register(tools, engines, pairing) {
       const session = exec.agent.session;
       // A deferred metrics receipt can wake this read while the next archive
       // is already writing. A synchronous recall log must not steal its lock.
+      const action = Object.prototype.hasOwnProperty.call(args, "action") ? args.action ?? null : null;
       let pending;
-      while ((pending = pendingIngressMetrics() ?? (args?.action === "read" && engine.pendingIngressWrites?.()))) {
+      while ((pending = pendingIngressMetrics() ?? (action === "read" && engine.pendingIngressWrites?.()))) {
         await pending;
         exec.signal?.throwIfAborted();
         if (owner(exec.agent) !== engine || exec.agent.session !== session)
           throw Error(unavailable(engines, exec.agent));
       }
       const controller = sessionController(engine, exec.agent, pairing);
-      return JSON.stringify(await controller.execute(args, exec));
+      return JSON.stringify(await controller.execute(args, exec, action));
     },
   });
   let stop, stopGuard, stopCapture;
@@ -242,14 +243,6 @@ function sessionController(engine, agent, pairing) {
 const liveStreams = new WeakMap();
 const legacyScope = Object.freeze({ first: 0 });
 
-// Treat continuation handles and opaque adapter metadata conservatively,
-// including when the global editing guard was explicitly relaxed.
-function continuing(route) {
-  return route?.previous_response_id != null || route?.previousResponseId != null ||
-    route?.conversation != null || route?.conversationId != null || route?.conversation_id != null ||
-    (route?.store != null && route.store !== false);
-}
-
 // A native Responses compaction route owns its wire prefix, including the
 // first request before it returns a signed item. Check the exact route only.
 function nativeRoute(config, options) {
@@ -331,6 +324,18 @@ export function prefixSummary(engine, agent, session, selected, options) {
   }
 }
 
+// A prepared dispatch owns this call's model capabilities before the session
+// has a usage anchor. Do not add internal budget fields to the wire request.
+function preparedOptions(options, prepared) {
+  const { config, modelInfo } = prepared ?? {};
+  if (!modelInfo || (config && (config.provider !== options.provider || config.model !== options.model))) return options;
+  const contextWindow = modelInfo.context?.contextWindow ?? options.contextWindow;
+  // Basic reserves zero when neither the prepared call nor the adapter
+  // supplies a cap. Carry that zero through later header/context lookups.
+  const maxTokens = config?.maxTokens ?? options.maxTokens ?? modelInfo.defaultMaxTokens ?? 0;
+  return { ...options, contextWindow, maxTokens };
+}
+
 // Cordis waterfall next() takes *no* arguments. Changing the request inside a
 // listener cannot change the final closure. Intercept the one instance dispatch
 // immediately before the waterfall, preserving the host's prepared registration.
@@ -356,13 +361,15 @@ function wrap(llm, engines, pairing, brands) {
         const scope = engine.historyEditScope ? null : legacyScope;
         try {
           controller = sessionController(engine, agent, pairing);
-          if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          const policyOptions = preparedOptions(options, key === "streamWithRegistration" ? rest[0] : undefined);
+          // A paused request can start a server-side continuation that survives resume.
+          if (engine.appendOnlyGuard(agent, policyOptions) || paused(state) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
-            controller.configure(agent, options);
+            controller.configure(agent, policyOptions);
             request = prefixRequest(engine, agent, state, options, request, markers, active, scope);
             break;
           }
-          const text = controller.notice(agent, options);
+          const text = controller.notice(agent, policyOptions);
           if (text) {
             const notice = pairing.createUserMessage({
               content: [{ type: "text", text }],

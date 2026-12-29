@@ -31,7 +31,7 @@ test("hybrid: separate engines admit one mid-turn maintenance per session step",
   t.after(async () => otherScope.fiber.dispose());
   x.begin();
   let step = 0;
-  while (x.meter.measure(x.session).totalTokens < 52000 && step < 48)
+  while (x.meter.measure(x.session).totalTokens < 60000 && step < 48)
     x.round("concurrent" + step++);
   assert.ok(x.meter.measure(x.session).totalTokens >= 48000);
   x.agent.status = "running";
@@ -785,7 +785,7 @@ test("#207: an inherited official checkpoint reads only its verified source arch
 });
 
 async function evidenceFixture(t, { cut = false, preset = "latest", second = false, repeat = false, mention = false } = {}) {
-  const x = await setup(t, { penroPreset: preset, localCut: cut });
+  const x = await setup(t, { penroPreset: preset, localCut: cut, bigGate: 200000 });
   const query = "base-anchor-479";
   const target = "ingress:geometry";
   const value = `{"part":"${query}","y":-12.875,"id":9007199254740993}`;
@@ -1241,8 +1241,8 @@ function observeUsage(x, usage) {
   x.controller().observe({ type: "assistant/message", data: { usage } }, x.session);
 }
 
-test("hybrid: count prompt and cached input, reserve output only in the policy window", async (t) => {
-  const x = await setup(t);
+test("hybrid: count prompt and cached input, align the policy budget with the host", async (t) => {
+  const x = await setup(t, { auto: true, headroomTokens: 65536, thresholdRatio: 0.8 });
   x.begin();
   x.notice();
   const c = x.controller();
@@ -1261,16 +1261,19 @@ test("hybrid: count prompt and cached input, reserve output only in the policy w
   assert.equal(c.latest, 125, "invalid usage must not replace a valid provider baseline");
   for (const [window, maxTokens, reserved] of [
     [80000, 4096, 4096],
-    [80000, 40000, 12000],
+    [80000, 40000, 40000],
     [80000, Infinity, 12000],
     [80001, -1, 12000],
-    [200000, undefined, 16384],
-    [80000, 0, 12000],
+    [200000, undefined, 0],
+    [200000, 16384, 16384],
+    [80000, 0, 0],
   ]) {
     const agent = { session: { requestHeader: () => ({ config: { ...x.agent.options, maxTokens } }) } };
     c.configure(agent, { contextWindow: window });
     assert.equal(c.contextWindow, window);
-    assert.equal(c.policy.cfg.usableWindow, window - reserved);
+    const physical = window - reserved;
+    const host = Math.floor(Math.min(0.8 * window, (usesWindowPressure() ? window : physical) - 65536));
+    assert.equal(c.policy.cfg.usableWindow, host > 0 ? Math.min(physical, host) : physical);
   }
 });
 
@@ -1498,7 +1501,7 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
     work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
   } = {}) {
-    const x = await setup(t, { turnEndMinGain: floor, ...config });
+    const x = await setup(t, { auto: true, minTokens: 20000, bigGate: 256000, turnEndMinGain: floor, ...config });
     x.agent.options.maxTokens = 8192;
     x.begin("prior context\n".repeat(shortTail ? 16000 : 11000));
     work(x);
@@ -1637,7 +1640,7 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
 });
 
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
-  const x = await setup(t);
+  const x = await setup(t, { bigGate: 150000 });
   x.begin();
   const preview = (await ingress(x, "huge", huge)).content[0].text;
   const bare = (target) => x.context({ action: "read", target });
@@ -1797,7 +1800,7 @@ function assertTiming(x, folds) {
 }
 
 test("hybrid: single group fold, checkpoint floor and separate lifecycle accounting", async (t) => {
-  const x = await setup(t);
+  const x = await setup(t, { bigGate: 150000 });
   x.begin();
   const tool = x.tool();
   assert.deepEqual(tool.parameters.properties.changes.items.required, ["start_id", "text"]);
@@ -3535,10 +3538,10 @@ test("hybrid: one fresh fold notice after find or invalid arguments (#106)", asy
       const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };
       x.begin();
       x.notice(opts);
-      x.round("brief", "information\n".repeat(1500));
+      x.round("brief", "information\n".repeat(5500));
       x.end();
       x.begin();
-      observeUsage(x, { inputTokens: 13000 });
+      observeUsage(x, { inputTokens: 42000 });
       for (let i = 0; i < 30 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
       const c = x.controller(), original = c.grant;
       assert.equal(original.decision.mode, "done");
@@ -3600,10 +3603,10 @@ test("hybrid: skipped-group validation earns only one immediate retry (#113, #12
       const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1], ...(contextWindow && { contextWindow }) };
       x.begin();
       x.notice(opts);
-      for (let i = 0; i < 3; i++) x.round("brief" + i, "information\n".repeat(500));
+      for (let i = 0; i < 3; i++) x.round("brief" + i, "information\n".repeat(contextWindow ? 500 : 1900));
       x.end();
       x.begin();
-      observeUsage(x, { inputTokens: 13000 });
+      observeUsage(x, { inputTokens: 42000 });
       for (let i = 0; i < 30 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
       const c = x.controller(), original = c.grant;
       assert.ok(original);
@@ -3652,16 +3655,16 @@ test("hybrid: skipped-group validation earns only one immediate retry (#113, #12
   }
 });
 
-test("hybrid: small completed Flash turn emits the first earned notice with fidelity contract", async (t) => {
+test("hybrid: completed Flash turn emits the first earned notice with fidelity contract", async (t) => {
   const x = await setup(t);
   const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };
   x.begin();
   x.notice(opts);
-  x.round("brief", "information\n".repeat(1500), "bash", { command: "cat <file>.txt" });
+  x.round("brief", "information\n".repeat(5500), "bash", { command: "cat <file>.txt" });
   x.end();
   x.begin();
   const c = x.controller(), p = c.policy;
-  observeUsage(x, { inputTokens: 13000 });
+  observeUsage(x, { inputTokens: 42000 });
   let rent = 0;
   for (let step = 0; step < 30; step++) {
     const req = x.notice(opts);
@@ -3669,7 +3672,7 @@ test("hybrid: small completed Flash turn emits the first earned notice with fide
       assert.ok(rent > 0);
       assert.equal(p.rentDone, 0);
       assert.equal(c.grant.decision.mode, "done");
-      assert.ok(c.grant.decision.inventory.completedTokens < 10000);
+      assert.ok(c.grant.decision.inventory.completedTokens >= 13000);
       assert.equal(p.settings.lambda, 2);
       const text = req.messages.at(-1).content[0].text;
       assert.ok(text.includes(fidelityContract));
@@ -3684,7 +3687,7 @@ test("hybrid: small completed Flash turn emits the first earned notice with fide
     rent = p.rentDone;
     x.round("carry" + step, "ok");
   }
-  assert.fail("small completed work should amortize the fold");
+  assert.fail("completed work should amortize the fold");
 });
 
 test("Shadow admission checks protected bytes and metadata before eviction (#114)", async (t) => {
@@ -4049,8 +4052,12 @@ test("hybrid: suppress impossible ranges, coalesce small neighbors, keep standal
     // Reproduce the tiny metered entries from #135 while pricing the checkpoint with the real host.
     for (const group of work) if (group.messages[1].toolCallId === "tiny") group.tokens = 20;
     summaries[0].tokens = 216;
+    // Keep the two independently eligible summary blocks above the
+    // economic floor while testing the tiny entries and range boundaries.
+    for (const group of summaries.slice(1)) group.tokens = 16000;
     const authorizedWorkIds = work.map(g => g.id), authorizedSummaryIds = summaries.map(g => g.id);
-    return { shouldNotify: true, foldOnlyAuthorized: !work.length, removableTokens: 3000,
+    const removableTokens = summaries.reduce((sum, group) => sum + group.tokens, 0);
+    return { shouldNotify: true, foldOnlyAuthorized: !work.length, removableTokens,
       authorizedIds: [...authorizedWorkIds, ...authorizedSummaryIds], authorizedWorkIds, authorizedSummaryIds };
   });
   const summary = (text) => x.append("user/message", createUserMessage({

@@ -72,6 +72,8 @@ window.__ModuleLoader__.load({
         hostHint: "当前仅显示这个子代理的 DSH 统计。压缩明细可用后会自动显示。",
         continuable: "可继续", singleTask: "单次任务",
         sessionTotals: "本会话累计",
+        usableWindow: "可用窗口", billingRegime: "计费类型", foldCalls: "折叠调用次数",
+        local: "本地", flat: "包月", known_cloud: "按量计费", unlisted_cloud: "未列价云模型",
         breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
         afterCompact: "最近压缩后首步", nextWaiting: "等待回复", nextUnknown: "未上报",
         nextHint: "最近一次原生压缩后首个完成请求的缓存读取和输入，不含摘要请求或本地小切。",
@@ -131,6 +133,8 @@ window.__ModuleLoader__.load({
         hostHint: "Only this subagent’s DSH statistics are available. Compression details will appear when available.",
         continuable: "Continuable", singleTask: "One-shot",
         sessionTotals: "Session total",
+        usableWindow: "Usable window", billingRegime: "Billing", foldCalls: "Fold calls",
+        local: "Local", flat: "Flat rate", known_cloud: "Metered", unlisted_cloud: "Unlisted cloud",
         breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
         afterCompact: "First step after compaction", nextWaiting: "Pending", nextUnknown: "Not reported",
         nextHint: "Cache reads and input for the first completed request after the last native compaction. Excludes the summary request and local cuts.",
@@ -836,6 +840,10 @@ window.__ModuleLoader__.load({
                 icon(data.frozen ? "M6 4l13 8-13 8z" : "M8 5v14M16 5v14", 13), t(data.frozen ? "unfreeze" : "freeze"))),
               h("details", null,
                 h("summary", { ref: advanced }, icon("M9 6l6 6-6 6", 12), t("parameters")),
+                finite(data.usableWindow) && row(t("usableWindow"), tokenValue(data.usableWindow)),
+                ["local", "flat", "known_cloud", "unlisted_cloud"].includes(data.billingRegime) &&
+                  row(t("billingRegime"), t(data.billingRegime)),
+                finite(data.foldCallCount) && row(t("foldCalls"), data.foldCallCount),
                 row(t("reuse"), policy(data.tau)),
                 row(t("reread"), finite(data.offload_q) && data.offload_q <= 1 ? policy(data.offload_q * 100) + "%" : "—"),
                 h("div", { className: "lc-presets", role: "group", "aria-label": t("choose"), "aria-busy": busy },
@@ -912,8 +920,8 @@ window.__ModuleLoader__.load({
     const ROUTES = "statelessResponsesRoutes";
     // Both plugin surfaces share these fields and one edit session.
     const GROUPS = [
-      { id: "basic", keys: ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", ROUTES, "firstStepPrefix"] },
-      { id: "archive", keys: ["ingressOffload", "ingressMinTokens", "stageFold", "penroPreset", "activeWorkHysteresis", "foldConservatism"] },
+      { id: "basic", keys: ["engineMode", "billingMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", ROUTES, "firstStepPrefix"] },
+      { id: "archive", keys: ["ingressOffload", "ingressMinTokens", "stageFold", "penroUsableWindow", "penroPreset", "activeWorkHysteresis", "foldConservatism"] },
       { id: "limits", keys: ["minTokens", "keepRounds", "chunkMin", "chunkMax", "pointerTokens", "keepRoundTokens", "bigGate", "cooldownMs", "turnEndMinGain"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
     ];
@@ -921,8 +929,9 @@ window.__ModuleLoader__.load({
     const BOOLEAN_DEFAULTS = {
       showStatusPill: true, localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
-    const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, takeoverPresets: true, engineMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
+    const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, takeoverPresets: true, engineMode: "auto", billingMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
     const OPTIONS = {
+      billingMode: ["auto", "metered", "local", "flat"],
       engineMode: ["auto", "cloud", "local"],
       takeoverPresets: ["true", "false", "list"],
       appendOnlyReasoningGuard: ["auto", "on", "off"],
@@ -931,11 +940,12 @@ window.__ModuleLoader__.load({
     };
     const OPTION_LABELS = {
       takeoverPresets: { true: "allPresets", false: "noPresets", list: "somePresets" },
+      billingMode: { auto: "auto", metered: "billMetered", local: "billLocal", flat: "billFlat" },
       engineMode: { auto: "engineAuto", cloud: "engineCloud", local: "engineLocal" },
       appendOnlyReasoningGuard: { auto: "guardAuto", on: "guardOn", off: "guardOff" },
     };
     const NUMBER_MIN = {
-      minTokens: 1, pointerTokens: 0, keepRounds: 1, ingressMinTokens: 0, chunkMin: 0, chunkMax: 1,
+      penroUsableWindow: 4096, minTokens: 1, pointerTokens: 0, keepRounds: 1, ingressMinTokens: 0, chunkMin: 0, chunkMax: 1,
       turnEndMinGain: 0, keepRoundTokens: 0, bigGate: 1, cooldownMs: 0, headroomTokens: 0,
       retainTokens: 0, compactionRetries: 0, maxOverflowRetries: 0,
     };
@@ -1013,6 +1023,7 @@ window.__ModuleLoader__.load({
           if (!parsed || parsed.kind === "clear") return parsed;
           const value = parsed.value;
           if (name === "activeWorkHysteresis") return Number.isFinite(value) && value > 0 ? parsed : undefined;
+          if (name === "penroUsableWindow" && value === 0) return parsed;
           if (name === "thresholdRatio") return typeof value === "number" && value > 0 && value < 1 ? parsed : undefined;
           return Number.isSafeInteger(value) && value >= NUMBER_MIN[name] ? parsed : undefined;
         },
@@ -1022,7 +1033,7 @@ window.__ModuleLoader__.load({
     const COPY = {
       takeoverPresets: [["接管预设", "选择哪些 Agent 预设使用 Live Compact。"], ["Preset scope", "Choose which presets use Live Compact the next time they load."]],
       showStatusPill: [["显示压缩状态", "在输入栏显示压缩状态。关闭后停止轮询，压缩照常运行。"], ["Show status pill", "Hide the composer indicator to stop polling without stopping compression."]],
-      localCut: [["本地小切", "默认从 20K token 起裁剪旧工具结果。高频调试建议开启，排障时可关闭以保留原文。"], ["Local cuts", "Trim older tool results from 20K tokens by default. Useful for frequent tests. Turn off to keep more detail during investigations."]],
+      localCut: [["本地小切", "按可用窗口大小裁剪旧工具结果。高频调试建议开启，排障时可关闭以保留原文。"], ["Local cuts", "Trim older tool results as the available window fills. Useful for frequent tests. Turn off to keep more detail during investigations."]],
       statelessResponsesRoutes: [
         ["无状态 Responses 路由", "仅添加每次都能完整重放历史的路由，不确定时请留空。自动模式仅允许对同一路由的纯文本和工具调用历史进行小切或折叠。"],
         ["Stateless Responses routes", "If unsure, leave this list empty. Add only routes that accept the full history on every request. Auto mode allows cuts and folding only for plain text and tool calls from the same route."],
@@ -1030,20 +1041,22 @@ window.__ModuleLoader__.load({
       firstStepPrefix: [["首轮前缀优化", "新会话和独立子代理先保存共享指令。命中率取决于服务商。"], ["First-step prefix optimization", "Move shared instructions first in new sessions and independent subagents. Cache hits depend on the provider."]],
       ingressOffload: [["入站归档", "在大型工具结果进入上下文前归档原文。"], ["Archive on ingress", "Archive large tool outputs before they enter the context."]],
       ingressMinTokens: [["工具结果归档下限", "在动态阈值之上再设一个下限。默认 0，仅使用动态阈值。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
+      penroUsableWindow: [["Penro 可用窗口上限", "留空或填 0 跟随宿主。正整数至少 4,096，只能缩小窗口。"], ["Penro window cap", "Leave blank or use 0 to follow the host. A cap of 4,096 tokens or more can only lower the limit."]],
+      billingMode: [["计费模式", "本地和包月保留 KV 缓存，仅在接近窗口上限时压缩。"], ["Billing mode", "Local and flat-rate modes preserve the KV cache until the context approaches its limit."]],
       penroPreset: [["Penro 预设", "默认 latest。会话预设优先于此设置。"], ["Penro preset", "Defaults to latest. A session override takes precedence."]],
       activeWorkHysteresis: [["活跃工作触发倍率", "输入正数，默认 2。paper-v1 固定为 2。"], ["Active work hysteresis", "Enter a positive number. Defaults to 2 and is fixed at 2 for paper-v1."]],
       stageFold: [["阶段折叠", "根据缓存收益，提示折叠已完成的工作阶段。"], ["Stage folding", "Suggest folding completed stages when the cache savings justify it."]],
       foldConservatism: [["折叠保守程度", "选择自动、轻度、标准，或输入大于 0 的自定义倍率。"], ["Fold conservatism", "Choose auto, light, standard, or a custom multiplier greater than 0."]],
       engineMode: [["运行模式", "按模型部署方式选择缓存策略，各层压缩开关保持不变。"], ["Engine mode", "Choose how to handle caching without changing individual compression layers."]],
       appendOnlyReasoningGuard: [["追加式推理保护", "保护已发送的推理历史。生效时暂停小切和折叠，入站归档仍可用。"], ["Append-only reasoning guard", "Protect prior reasoning by pausing local cuts and folding. Ingress archival stays available."]],
-      minTokens: [["轮末起切阈值", "上下文达到此值后开始小切，默认 20,000 token。"], ["Turn-end cut threshold", "Start cutting at this context size. Defaults to 20,000 tokens."]],
+      minTokens: [["轮末起切阈值", "留空时根据可用窗口自动计算起切点。"], ["Turn-end cut threshold", "Leave blank to calculate the start from the usable window."]],
       pointerTokens: [["仅保留指针的阈值", "超过此 token 数只留指针。默认 0，跟随单次上限。"], ["Pointer-only threshold", "Keep only a pointer above this token count. Zero follows the maximum cut size."]],
       keepRounds: [["保留原文轮数", "保留最近完成的工具轮，默认 3 轮。"], ["Rounds kept verbatim", "Keep the most recent completed tool rounds. Defaults to 3."]],
       chunkMin: [["单次小切下限", "不足此值不裁剪，默认 1,000 token。"], ["Minimum cut size", "Skip smaller cuts. Defaults to 1,000 tokens."]],
       chunkMax: [["单次小切上限", "每次最多裁剪的量，默认 32,000 token。"], ["Maximum cut size", "Limit each cut to this many tokens. Defaults to 32,000."]],
       turnEndMinGain: [["轮末批次净减下限", "留空时，缓存路由在有余量时推迟重写量超过净减量 8 倍的批次。显式 0 关闭，正数指定净减下限。"], ["Minimum turn-end token reduction", "Blank defers cached rewrites above 8× savings when there is headroom. Zero disables deferral. Positive values set the gain floor."]],
       keepRoundTokens: [["轮末停止线", "降到此值以下停止裁剪，默认 32,000 token。"], ["Turn-end stop threshold", "Stop cutting below this size. Defaults to 32,000 tokens."]],
-      bigGate: [["绝对停切线", "超过此值交给大压缩，默认 650,000 token。"], ["Absolute cut ceiling", "Leave larger contexts to native compaction. Defaults to 650,000 tokens."]],
+      bigGate: [["绝对停切线", "达到此值后停止小切。留空时跟随可用窗口。"], ["Absolute cut ceiling", "Stop cuts at this size. Defaults to the usable window."]],
       cooldownMs: [["大压缩后冷却时间", "单位为毫秒。默认 0，仅跳过一次。"], ["Cooldown after compaction", "In milliseconds. Zero skips just one cut."]],
       thresholdRatio: [["大压缩触发比例", "取值在 0 和 1 之间，默认 0.8（80%）。"], ["Compaction trigger ratio", "Between 0 and 1, excluding both. Defaults to 0.8 (80%)."]],
       headroomTokens: [["大压缩预留空间", "为后续请求预留，默认 65,536 token。"], ["Compaction headroom", "Leave room for subsequent requests. Defaults to 65,536 tokens."]],
@@ -1090,6 +1103,7 @@ window.__ModuleLoader__.load({
       overridden: "已覆盖", reset: "恢复继承", unavailableHost: "宿主没有提供这一项配置",
       inherit: "继承 · {value}", automatic: "留空继承",
       auto: "自动", on: "开启", off: "关闭", light: "轻度", standard: "标准", custom: "自定义", multiplier: "自定义正数倍率",
+      billMetered: "按量付费", billLocal: "本地或免费", billFlat: "包月或固定费率",
       engineAuto: "自动选择", engineCloud: "云端缓存计费", engineLocal: "纯本地", guardAuto: "自动（GPT-6.2+ / Responses / 带签名的 thinking）", guardOn: "强制开启", guardOff: "关闭",
     });
     const en = dictionary("en", {
@@ -1117,6 +1131,7 @@ window.__ModuleLoader__.load({
       overridden: "Overridden", reset: "Restore inheritance", unavailableHost: "The host does not serve this namespace",
       inherit: "Inherit · {value}", automatic: "Inherit when blank",
       auto: "Auto", on: "On", off: "Off", light: "Light", standard: "Standard", custom: "Custom", multiplier: "Custom positive multiplier",
+      billMetered: "Metered", billLocal: "Local or free", billFlat: "Flat rate or subscription",
       engineAuto: "Auto routing", engineCloud: "Cloud cache billing", engineLocal: "Purely local", guardAuto: "Auto (GPT-6.2+ / Responses / signed thinking)", guardOn: "Force on", guardOff: "Off",
     });
 
