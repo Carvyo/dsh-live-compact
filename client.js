@@ -52,6 +52,12 @@ window.__ModuleLoader__.load({
         adoptedHelp: "只调整请求顺序，保留会话原文。", sampleScope: "读数为整次请求的缓存读取量和输入量。",
         prefixCache: "首轮前缀缓存", prefixHit: "首步命中", prefixUnreported: "未上报",
         prefixBefore: "任务前的内容", prefixRules: "工作区指令", prefixSkills: "技能目录", prefixBoth: "工作区指令、技能目录",
+        firstReason: "首步未前置原因", firstReason_unknown: "未知（缺少当时的判断记录）",
+        firstReason_off: "首步时未开启优化", firstReason_paused: "首步时已暂停或停用",
+        firstReason_empty: "没有可前置的指令或技能目录", firstReason_invocation: "包含技能调用",
+        firstReason_catalog: "无法核实完整技能目录", firstReason_instructions: "无法核实完整工作区指令",
+        firstReason_batch: "无法核实首步消息顺序", firstReason_unsupported: "包含未识别的附加消息",
+        firstReason_changed: "提交顺序与前置建议不同",
         prefixReads: "首步缓存读取 / 输入", prefixScope: "首步完成后按整次请求统计，无法单独衡量前缀收益。",
         childCache: "子代理首轮缓存", child: "子代理", childRate: "合计命中", childReads: "读取 / 输入", childHit: "命中率",
         childScope: "仅合计有读数的直属子代理，按首步输入量加权，不计入本会话累计。",
@@ -112,6 +118,12 @@ window.__ModuleLoader__.load({
         adoptedHelp: "Only the request order changes. History stays intact.", sampleScope: "Reads and input cover the entire request.",
         prefixCache: "First-step prefix cache", prefixHit: "Hit rate", prefixUnreported: "Not reported",
         prefixBefore: "Before the task", prefixRules: "Workspace instructions", prefixSkills: "Skill catalog",
+        firstReason: "Why no prefix?", firstReason_unknown: "Unknown (no first-step decision record)",
+        firstReason_off: "Optimization was off", firstReason_paused: "Paused or disabled",
+        firstReason_empty: "No instructions or skill catalog to move", firstReason_invocation: "Skill invocation",
+        firstReason_catalog: "Unverified skill catalog", firstReason_instructions: "Unverified workspace instructions",
+        firstReason_batch: "Unverified message order", firstReason_unsupported: "Unrecognized extra message",
+        firstReason_changed: "Committed order differed from the proposed order",
         prefixBoth: "Workspace instructions and skill catalog", prefixReads: "First-step cache reads / input",
         prefixScope: "Reads cover the entire completed request in step one. The gain from reordering alone is unknown.",
         childCache: "Subagent first steps", child: "Subagent", childRate: "Combined", childReads: "Reads / input", childHit: "Hit rate",
@@ -312,6 +324,8 @@ window.__ModuleLoader__.load({
           pair: read.toLocaleString("en-US") + " / " + input.toLocaleString("en-US") };
       }
 
+      const firstReasons = new Set(["off", "paused", "empty", "invocation", "catalog", "instructions",
+        "batch", "unsupported", "changed"]);
       function prefixOverview(data, prefix, t, row, expansion) {
         const info = data.prefixOptimization;
         const first = prefix?.state, next = data.afterCompact;
@@ -330,6 +344,8 @@ window.__ModuleLoader__.load({
           value.skills === true ? "prefixBoth" : "prefixRules" : "prefixSkills");
         const firstLabel = ordered ? parts(prefix) : t(first === "absent" ? "prefixAbsent" :
           first === "inherited" ? "childInherited" : first === "pending" ? "prefixPending" : "prefixUnknown");
+        const reason = !data.readOnly && info.state !== "history" && firstReasons.has(info.firstReason)
+          ? info.firstReason : "unknown";
         const initial = ordered ? reading(prefix) : first === "absent" && reading(info.firstUsage);
         const after = next?.state === "observed" && reading(next);
         const tile = (name, sample, empty) => h("div", null,
@@ -341,6 +357,7 @@ window.__ModuleLoader__.load({
             h("span", { className: "lc-value lc-prefix-state", "data-active": active },
               t(status === "pending" ? "resume" : status))),
           row(t("initialOrder"), firstLabel),
+          first === "absent" && row(t("firstReason"), t("firstReason_" + reason)),
           status === "adopted" && hasParts(info) && row(t("stableParts"), parts(info)),
           status === "reorderedGuard" && hasParts(info) && row(t("lastParts"), parts(info)),
           h("div", { className: "lc-prefix-samples" },

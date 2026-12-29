@@ -93,14 +93,14 @@ function publish(x, type, data, options) {
   x.ctx.emit("session/event", x.session, x.append(type, data, options));
 }
 
-async function request(x, turn, step, input, blocks, usage) {
+async function request(x, turn, step, input, blocks, usage, commit = messages => messages) {
   const at = { turn, step }, append = { surfaceOp: "append" };
   if (step === 1) publish(x, "turn/start", { turn });
   const decision = await preStep(x, enter(input, ...blocks), { ...at, messages: [input] });
   publish(x, "step/start", at);
   if (turn === 1 && step === 1)
     publish(x, "system/message", { ...at, message: createSystemMessage("Test system prompt") }, append);
-  for (const item of decision.messages) publish(x, "user/message", item, append);
+  for (const item of commit(decision.messages)) publish(x, "user/message", item, append);
   if (!x.session.requestHeader())
     publish(x, "request/header", { header: { config: x.agent.options }, reason: "initial" });
   x.notice({ messages: x.session.deriveMessages(), signal: x.signal });
@@ -203,6 +203,91 @@ test("first step: the switch alone does not credit an unmodified request with ca
   x.engine.liveConfig = { firstStepPrefix: false };
   assert.equal("firstStepPrefix" in await status(x), false);
   assert.equal(dock.firstStepPrefix?.state, "absent");
+});
+
+test("first-step reason: identical receipts distinguish live decisions without changing admission", async t => {
+  const usage = { inputTokens: 100, cacheReadTokens: 0 };
+  for (const [reason, blocks] of [
+    ["empty", []], ["empty", [time]], ["invocation", [rules, message("skill-invocation")]],
+    ["catalog", [rules, message("skill-catalog", { form: "catalog" })]],
+    ["instructions", [skills, message("agent-instructions", { baseline: false })]],
+    ["batch", [rules, { ...rules, id: "other" }]],
+    ["unsupported", [rules, message("private-plugin-name", {}, "private payload")]],
+    ["off", [rules, skills]], ["paused", [rules, skills]], ["changed", [rules, skills]],
+  ]) {
+    const x = await setup(t, { firstStepPrefix: reason !== "off", localCut: false });
+    const state = x.engine.stateFor(x.agent);
+    state.frozen = reason === "paused";
+    const admitted = await request(x, 1, 1, task, blocks, usage, () => [task, ...blocks]);
+    assert.deepEqual(admitted, reason === "changed" ? [rules, skills, task] : [task, ...blocks]);
+    state.frozen = false;
+    x.engine.liveConfig = { firstStepPrefix: true, localCut: false };
+    const view = await status(x);
+    assert.deepEqual(view.firstStepPrefix, { state: "absent" });
+    assert.deepEqual(view.prefixOptimization, { state: "initial", firstReason: reason,
+      firstUsage: { cacheReadTokens: 0, measuredPromptTokens: 100 } });
+    assert.equal("prefixOptimization" in await status(x, false), false);
+    assert.doesNotMatch(JSON.stringify(view), /private-plugin-name|private payload/);
+  }
+});
+
+test("first-step reason: only the committed task qualifies and replay never invents a decision", async t => {
+  const config = { firstStepPrefix: true, localCut: false };
+  const usage = { inputTokens: 20, cacheReadTokens: 80 };
+  const x = await setup(t, config);
+  await request(x, 1, 1, task, [rules, message("skill-invocation")], usage);
+  await request(x, 1, 2, message("user"), [], { inputTokens: 100, cacheReadTokens: 0 });
+  const first = (await status(x)).prefixOptimization;
+  assert.equal(first.firstReason, "invocation");
+  assert.deepEqual(first.firstUsage, { cacheReadTokens: 80, measuredPromptTokens: 100 });
+  const restored = await setup(t, config, {
+    header: x.session.header, events: [...x.session.snapshotEvents()], inheritedEventCount: 0,
+  });
+  assert.deepEqual((await status(restored)).prefixOptimization, { state: "initial", firstUsage: first.firstUsage });
+  const replaced = await setup(t, config);
+  await request(replaced, 1, 1, task, [time], usage, () => [message("user"), time]);
+  assert.equal((await status(replaced)).firstStepPrefix.state, "absent");
+  assert.equal("firstReason" in (await status(replaced)).prefixOptimization, false);
+  const ordered = await setup(t, config);
+  await request(ordered, 1, 1, task, [time], { inputTokens: 100 }, () => [rules, task, time]);
+  assert.equal((await status(ordered)).firstStepPrefix.state, "observed");
+  assert.equal("firstReason" in (await status(ordered)).prefixOptimization, false);
+});
+
+test("first-step reason: a disabled session keeps the original order even if resumed during admission", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const state = x.engine.stateFor(x.agent);
+  state.enabled = false;
+  x.ctx.on("agent/pre-step", async (_event, next) => {
+    const decision = await next();
+    state.enabled = true;
+    return decision;
+  });
+  const admitted = await request(x, 1, 1, task, [skills], { inputTokens: 100 });
+  assert.deepEqual(admitted, [task, skills]);
+  assert.deepEqual((await status(x)).prefixOptimization, { state: "initial", firstReason: "paused" });
+});
+
+test("first-step reason: pending, interrupted and superseded admissions cannot supply a reason", async t => {
+  for (const mode of ["interrupted", "superseded"]) {
+    const x = await setup(t, { firstStepPrefix: true, localCut: false });
+    const at = { turn: 1, step: 1 }, visible = { surfaceOp: "append" };
+    publish(x, "turn/start", { turn: 1 });
+    await preStep(x, enter(task, time));
+    const current = mode === "superseded" ? { ...x, agent: { ...x.agent }, controller: () => undefined } : x;
+    if (current !== x) x.engine.stateFor(current.agent, { created: true });
+    publish(x, "step/start", at);
+    publish(x, "user/message", task, visible);
+    const pending = await status(current);
+    assert.equal(pending.firstStepPrefix.state, "pending");
+    assert.equal("firstReason" in pending.prefixOptimization, false);
+    publish(x, "assistant/message", { ...at, stream: [], interrupted: mode === "interrupted",
+      message: createAssistantMessage({ source: x.agent.options, content: [{ type: "text", text: "ok" }] }),
+    }, visible);
+    const view = await status(current);
+    assert.equal(view.firstStepPrefix.state, mode === "interrupted" ? "unavailable" : "absent");
+    assert.equal("firstReason" in view.prefixOptimization, false);
+  }
 });
 
 test("first step: the default preserves DSH order, both stable blocks are optional", async (t) => {

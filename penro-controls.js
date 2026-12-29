@@ -75,10 +75,11 @@ export function dockStatistics(state, session, sessionTotals, firstStepPrefix) {
   const firstUsage = prefix.state === "absent" && first?.result?.measuredPromptTokens > 0
     ? { cacheReadTokens: first.result.cacheReadTokens, measuredPromptTokens: first.result.measuredPromptTokens }
     : undefined;
+  const firstReason = prefix.state === "absent" && state.statsPrefix?.firstReason;
   return {
     firstStepPrefixEnabled: firstStepPrefix,
     ...(firstStepPrefix && { prefixOptimization: {
-      ...prefixStatus(session, state, paused(state)), ...(firstUsage && { firstUsage }),
+      ...prefixStatus(session, state, paused(state)), ...(firstUsage && { firstUsage }), ...(firstReason && { firstReason }),
     } }),
     ...(visible && { firstStepPrefix: prefix }),
     ...(visible && children?.size && !child && { childCount: children.size }),

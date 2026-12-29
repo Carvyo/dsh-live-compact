@@ -267,35 +267,70 @@ function firstStepKind(message) {
   return initialTask(message.source) ? "task" : initialContextKind(message);
 }
 
-function orderFirstStep(engine, event, decision, agent, session) {
+// The host snapshots messages before publishing them. Match the first committed
+// task by a transient ID digest, never by its text or by a reusable session ID.
+const pendingFirstOrders = new WeakMap();
+function observeFirstOrder(state, event) {
+  if (event.type !== "user/message" && event.type !== "step/end" && event.type !== "turn/end") return;
+  const pending = pendingFirstOrders.get(state);
+  if (!pending) return;
+  const stats = state.statsPrefix;
+  pendingFirstOrders.delete(state);
+  if (stats === pending.stats && stats.first?.kinds[0] === "task" && event.type === "user/message" &&
+      nonempty(event.data?.id) && contentHash(event.data.id) === pending.task) stats.firstReason = pending.reason;
+}
+
+function orderFirstStep(engine, event, decision, agent, session, skipped) {
   try {
     // Downstream listeners can await I/O. Recheck the original owner and live
     // controls before touching the batch, without rebinding a stale session.
     if (decision?.kind !== "enter" || event.signal?.aborted || event.agent !== agent ||
         agent.session !== session || !currentAgent(engine, agent, lifecyclePairing) || !owns(engine, agent)) return decision;
     const state = engine.sessionState.get(session.id);
-    if (!state || paused(state) || !hybridSettings(engine.liveConfig).firstStepPrefix) return decision;
-    if (session.header?.isSeeded !== false || session.inheritedEventCount !== 0 ||
+    if (!state || session.header?.isSeeded !== false || session.inheritedEventCount !== 0 ||
         session.surface?.nodes?.length !== 0 || session.requestHeader() !== undefined) return decision;
-    const input = decision.messages;
     const task = event.messages?.[0];
+    const record = (reason, result = decision) => {
+      try {
+        const stats = state.statsPrefix, first = stats?.first;
+        if (first && !first.result && !first.kinds.length && first.next === session.seq &&
+            task?.role === "user" && nonempty(task.id) && initialTask(task.source)) {
+          pendingFirstOrders.set(state, { stats, task: contentHash(task.id), reason });
+        }
+      } catch { /* Missing diagnostics must never change the proposed order. */ }
+      return result;
+    };
+    if (skipped) return record(skipped);
+    if (paused(state)) return record("paused");
+    if (!hybridSettings(engine.liveConfig).firstStepPrefix) return record("off");
+    const input = decision.messages;
     const source = task?.source;
     if (!Array.isArray(event.messages) || event.messages.length !== 1 || task?.role !== "user" || !nonempty(task.id) ||
-        !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5) return decision;
+        !Array.isArray(input) || input[0] !== task || input.length > 5) return record("batch");
     if (!initialTask(source)) return decision;
+    if (input.length < 2) return record("empty");
     const blocks = new Map();
     const ids = new Set([task.id]);
     for (const message of input.slice(1)) {
       const kind = initialContextKind(message);
-      if (!kind || blocks.has(kind) || !nonempty(message.id) || ids.has(message.id)) return decision;
+      if (!kind) {
+        switch (message.source?.kind) {
+          case "skill-invocation": return record("invocation");
+          case "skill-catalog": return record("catalog");
+          case "agent-instructions": return record("instructions");
+          default: return record("unsupported");
+        }
+      }
+      if (blocks.has(kind) || !nonempty(message.id) || ids.has(message.id)) return record("batch");
       blocks.set(kind, message);
       ids.add(message.id);
     }
     const prefix = [blocks.get("agent-instructions"), blocks.get("skill-catalog")].filter(Boolean);
-    if (!prefix.length) return decision;
+    if (!prefix.length) return record("empty");
     // Keep task and snapshots in host order. Other pre-step listeners can
     // append the time snapshot after this listener returns.
-    return { ...decision, messages: [...prefix, ...input.filter((m) => !prefix.includes(m))] };
+    // "changed" only survives if the host ultimately commits the task first.
+    return record("changed", { ...decision, messages: [...prefix, ...input.filter((m) => !prefix.includes(m))] });
   } catch {
     // Unrecognized host shapes must not prevent an already admitted step.
     return decision;
@@ -3217,6 +3252,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           observePrefix(session, event, this[cordisOriginal] ?? this);
           observeUsage(state, session, event);
           observePrompt(state, event, session);
+          observeFirstOrder(state, event);
           const penro = state?.penro;
           // Our checkpoint hooks apply the measured delta after append returns.
           // A synchronous session/event must not discard the provider baseline first.
@@ -3307,16 +3343,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
-        if (!ownsAutomatic(this, agent) || this.stateFor(agent).enabled === false) return next?.();
+        if (!ownsAutomatic(this, agent)) return next?.();
+        const owner = this.stateFor(agent);
         const session = agent.session;
+        const first = event.turn === 1 && event.step === 1;
+        if (first) pendingFirstOrders.delete(owner);
+        if (owner.enabled === false) {
+          return first && typeof next === "function"
+            ? orderFirstStep(this, event, await next(), agent, session, "paused") : next?.();
+        }
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
         if (!ownsAutomatic(this, agent, session)) return next();
         const settings = hybridSettings(this.liveConfig);
         // Order the admitted batch once, even in pure Penro mode. Let downstream
         // errors propagate and never mutate the claimed inbox or committed history.
-        const admit = settings.firstStepPrefix && event.turn === 1 && event.step === 1
-          ? async () => orderFirstStep(this, event, await next(), agent, session)
+        const admit = first
+          ? async () => orderFirstStep(this, event, await next(), agent, session, settings.firstStepPrefix ? null : "off")
           : next;
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();

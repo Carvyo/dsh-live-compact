@@ -1372,6 +1372,41 @@ test("one prefix panel separates an older first step, the latest native step and
   client.unmount();
 });
 
+test("first-step reason: localize known reasons only on an unmodified first step", async () => {
+  for (const language of ["zh", "en"]) {
+    const client = await readyClient({ language, width: 280, portal: false });
+    await openPanel(client);
+    const render = async (firstReason, extra = {}) => textOf(await refreshPrefix(client, { state: "absent" }, {
+      firstStepPrefixEnabled: true, prefixOptimization: { state: "initial", firstReason,
+        firstUsage: { cacheReadTokens: 0, measuredPromptTokens: 100 } }, ...extra }));
+    for (const [reason, zh, en] of [
+      ["off", "首步时未开启优化", "Optimization was off"],
+      ["paused", "首步时已暂停或停用", "Paused or disabled"],
+      ["empty", "没有可前置的指令或技能目录", "No instructions or skill catalog"],
+      ["invocation", "包含技能调用", "Skill invocation"],
+      ["catalog", "无法核实完整技能目录", "Unverified skill catalog"],
+      ["instructions", "无法核实完整工作区指令", "Unverified workspace instructions"],
+      ["batch", "无法核实首步消息顺序", "Unverified message order"],
+      ["unsupported", "包含未识别的附加消息", "Unrecognized extra message"],
+      ["changed", "提交顺序与前置建议不同", "Committed order differed"],
+    ]) {
+      const panel = await render(reason);
+      assert.ok(panel.includes(language === "zh" ? zh : en), panel);
+      assert.match(panel, /0%.*0 \/ 100/);
+    }
+    for (const [reason, extra] of [[undefined], ["__proto__"], ["secret"], ["off", { readOnly: true }]]) {
+      const panel = await render(reason, extra);
+      assert.match(panel, language === "zh" ? /未前置原因.*未知/ : /Why no prefix.*Unknown/);
+      assert.doesNotMatch(panel, /secret|__proto__|首步时未开启优化|Optimization was off/);
+    }
+    for (const state of ["observed", "pending", "unavailable", "inherited"]) {
+      const panel = await render("off", { firstStepPrefix: { state, instructions: true } });
+      assert.doesNotMatch(panel, /未前置原因|Why no prefix/);
+    }
+    client.unmount();
+  }
+});
+
 test("the combined prefix display distinguishes missing data from zero, even with a high session rate", async () => {
   const client = await readyClient({ language: "zh" });
   await openPanel(client);
