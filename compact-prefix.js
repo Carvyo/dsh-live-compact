@@ -303,7 +303,7 @@ function project(session, input, allowOrder) {
   }
   // The selected summary can end between these two items. Authenticate
   // the complete order while projecting only the selected objects.
-  if (allowOrder && !allowOrder([rules, skills].filter(i => i !== undefined).map(i => messages[i]))) return input;
+  if (allowOrder && !allowOrder([rules, skills].filter(i => i !== undefined).map(i => messages[i]), messages)) return input;
   const result = [head];
   if (rules !== undefined && rules < input.length) result.push(input[rules]);
   if (skills !== undefined && skills < input.length) result.push(input[skills]);

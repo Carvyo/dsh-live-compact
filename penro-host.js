@@ -3,7 +3,7 @@
 import { agentLoopMarkers } from "./adapter.js";
 import { compactPrefixMessages } from "./compact-prefix.js";
 import { confirmedPrefix, fallbackPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
-import { prefixRoute } from "./penro-route.js";
+import { checkPrefixHistory, prefixRoute } from "./penro-route.js";
 import { hybridSettings, routeSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
@@ -253,7 +253,15 @@ function permitPrefix(engine, agent, state, options) {
       routeSettings(engine.liveConfig).appendOnlyReasoningGuard === "on" ||
       nativeRoute(engine.liveConfig, options) || continuing(options) || continuing(agent.options) ||
       continuing(agent.session.requestHeader?.()?.config) || continuing(agent.session.requestContext?.())) return false;
-  return prefixRoute(engine, agent, options);
+  const route = prefixRoute(engine, agent, options);
+  return route && checkPrefixHistory(route, options.messages) ? route : undefined;
+}
+
+// A bounded selection can hide an earlier API switch, even when the last
+// reply matches. Inspect the omitted tail without adding it to the request.
+function orderedPrefix(session, selected, route, allow) {
+  return compactPrefixMessages(session, selected, (stable, full) =>
+    checkPrefixHistory(route, full, selected.length) && allow(stable));
 }
 
 function prefixRequest(engine, agent, state, options, request, markers, active, scope) {
@@ -268,7 +276,7 @@ function prefixRequest(engine, agent, state, options, request, markers, active, 
     return request;
   }
   if (!mayProject(session, checkpoint, original(engine))) return request;
-  const ordered = compactPrefixMessages(session, options.messages, stable =>
+  const ordered = orderedPrefix(session, options.messages, route, stable =>
     stable.every(item => options.messages.some(message => message.id === item.id)));
   if (ordered === options.messages) {
     leavePrefix(session, checkpoint, "unchanged", original(engine));
@@ -308,7 +316,7 @@ export function prefixSummary(engine, agent, session, selected, options) {
     if (!route) return options;
     const history = options.messages.slice(0, -1);
     if (!history.every((m, i) => m === selected[i])) return options;
-    const ordered = compactPrefixMessages(session, history, stable =>
+    const ordered = orderedPrefix(session, history, route, stable =>
       confirmedPrefix(session, checkpoint, stable, route, original(engine), original(agent)));
     if (ordered === history || (engine.historyEditScope &&
         engine.historyEditScope(agent, undefined, "request")?.first !== 0)) return options;

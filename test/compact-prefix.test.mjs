@@ -686,6 +686,8 @@ test("an unprojected dispatch only retires the previous order after a visible re
       }
       observePrefix(x.session, event, x.engine);
       const visible = result === "complete" || result === "partial";
+      if (!visible) assert.deepEqual(prefixStatus(x.session, x.state), { state: "adopted", instructions: true, skills: true });
+      else assert.equal(prefixStatus(x.session, x.state).state, api ? "waiting" : "guarded");
       assert.equal(x.next() === x.options, visible, result);
       const seq = x.session.seq++;
       x.events[seq] = { seq, type: "step/start", data: { turn: 4, step: 1 } };
@@ -824,6 +826,44 @@ test("an empty attempt cannot replace a confirmed API or retire a valid order", 
   assert.equal(mayProject(x.session, x.checkpoint), true);
 });
 
+test("a protected empty reply still invalidates live and restored order evidence", t => {
+  for (const extra of [{ api: "openai-responses" }, { prefixDigest: "bound" }, { kind: "unknown" }]) {
+    for (const mode of ["projected", "fallback", "untracked"]) {
+      const x = bound(t, { api: "openai-completions" });
+      x.llm.stream(x.input);
+      x.confirm();
+      if (mode === "projected") x.llm.stream(x.input);
+      if (mode === "fallback") x.llm.stream(x.mark({ ...x.input, store: true }));
+      const replayState = piReplay("openai-completions");
+      Object.assign(replayState.response, extra);
+      replayState.blocks = [];
+      const reply = message("model", { ...route, replayState }, "assistant");
+      reply.content = [];
+      const event = appendReply(x, { message: reply });
+      if (mode !== "untracked") observePrefix(x.session, event, x.engine);
+      assert.notEqual(prefixStatus(x.session, x.state).state, "adopted", mode);
+      assert.equal(x.next(), x.options, mode);
+      assert.equal(mayProject(x.session, x.checkpoint), false, mode);
+    }
+  }
+});
+
+test("only a host-confirmed invisible, unbound reply can be skipped when inferring the next API", t => {
+  for (const variant of ["empty", "unknown", "visible", "bound"]) {
+    const x = bound(t, { api: "openai-completions" });
+    x.events[19].seq = 19;
+    const api = variant === "bound" ? "openai-responses" : "google-generative-ai";
+    const reply = message("model", { ...route, replayState: piReplay(api) }, "assistant");
+    const event = x.events[18] = { seq: 18, type: "assistant/message", surfaceOp: "append", data: { message: reply } };
+    if (variant !== "visible") {
+      reply.content = [];
+      reply.source.replayState.blocks = [];
+    }
+    if (variant !== "unknown") x.session.deriveEventMessage = e => e === event ? null : e.data.message;
+    assert.equal(x.llm.stream(x.input).messages[1], variant === "empty" ? x.rules : x.checkpoint, variant);
+  }
+});
+
 test("retained replay and the last confirmed reply must agree with the resolved API", t => {
   const x = bound(t, { api: "openai-completions" });
   Object.assign(x.call.source, route, { replayState: piReplay("google-generative-ai", "tool-call") });
@@ -838,6 +878,23 @@ test("retained replay and the last confirmed reply must agree with the resolved 
   event.data.message.source.replayState = piReplay("google-generative-ai");
   assert.equal(x.next(), x.options);
   assert.equal(x.llm.stream(x.input), x.input);
+});
+
+test("a short summary checks API evidence in its omitted tail without sending that tail", t => {
+  for (const changed of [false, true]) {
+    const x = bound(t, changed ? { api: "openai-completions" } : {});
+    x.llm.stream(x.input);
+    const first = appendReply(x, {}, { ...route, replayState: piReplay("openai-completions") });
+    observePrefix(x.session, first, x.engine);
+    assert.equal(x.llm.stream(x.input).messages[1], x.rules);
+    x.confirm(); // the last reply does not repeat the API
+    // Reproduce a pre-fix receipt whose last reply hid an earlier switch.
+    if (changed) first.data.message.source.replayState = piReplay("google-generative-ai");
+    const summary = x.next();
+    if (changed) assert.equal(summary, x.options);
+    else assert.deepEqual(summary.messages, [x.head, x.rules, x.checkpoint, x.call, x.result, x.task, x.runtime, x.final]);
+    assert.equal(x.llm.stream(x.input).messages[1], changed ? x.checkpoint : x.rules);
+  }
 });
 
 test("a protected reply outside the selected summary is never an order receipt", t => {
@@ -998,6 +1055,19 @@ test("a subscription continuation binds the last result to the matching local to
   }
 });
 
+test("validate advertised tool IDs before another reply can supply a continuation marker", () => {
+  const [call, a, b, reply] = batch();
+  const duplicate = { ...call, content: [...call.content, call.content[0]] };
+  const next = { ...reply, content: duplicate.content };
+  const failed = { ...a, isError: true };
+  assert.equal(opaquePrefixMessage(duplicate), true);
+  assert.equal(opaquePrefixMessage(next, [call, a, b, next, a, b], 3, subscription), true);
+  for (const [results, invalid] of [
+    [[a, b], false], [[b, failed], false], [[b], true], [[a, a, b], true],
+    [[{ ...a, toolCallId: "other" }, b], true], [[a, b, { ...a, source: { callId: "z" }, toolCallId: "z" }], true],
+  ]) assert.equal(opaquePrefixMessage(call, [call, ...results], 0, subscription), invalid);
+});
+
 test("the last result cannot hide an incomplete, duplicate or unrelated tool batch", () => {
   const [call, a, b, reply] = batch();
   const other = { ...a, toolCallId: "other", source: { ...a.source, callId: "other" } };
@@ -1039,8 +1109,9 @@ test("untracked visible interruptions block live adoption and a first summary af
       x.llm.stream(x.input);
       x.confirm();
     }
-    const event = appendReply(x, { interrupted: true });
-    if (empty) event.data.message.content = [];
+    const reply = { ...message("model", route, "assistant"), id: "untracked" };
+    if (empty) reply.content = [];
+    appendReply(x, { interrupted: true, message: reply });
     assert.equal(x.next() === x.options, !old || !empty);
     assert.equal(mayProject(x.session, x.checkpoint), empty);
     if (!empty) {

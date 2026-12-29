@@ -218,6 +218,11 @@ function nativeReplay(message, replay, response) {
     Array.isArray(replay.blocks) && replay.blocks.length === content.length && replayContent(message, replay.blocks);
 }
 
+function toolResultId(message) {
+  const { source, toolCallId } = message;
+  if (source?.kind === "tool" && source.callId === toolCallId && present(toolCallId)) return toolCallId;
+}
+
 // The subscription adapter restores a fixed prompt after a tool result. Verify
 // that exact adjacency in both a request slice and the durable event log.
 // For a batch, afterToolV1 refers to the last result, not the first call.
@@ -235,10 +240,9 @@ function matchingTool(source, marker, history, index) {
       m = e.data?.message;
     }
     if (m?.role === "tool") {
-      if (m.source?.kind !== "tool" || m.source.callId !== m.toolCallId ||
-          !present(m.toolCallId) || results.has(m.toolCallId) ||
-          (!results.size && m.toolCallId !== marker.afterToolV1)) return false;
-      results.add(m.toolCallId);
+      const id = toolResultId(m);
+      if (!id || results.has(id) || (!results.size && id !== marker.afterToolV1)) return false;
+      results.add(id);
       continue;
     }
     if (!results.size || m?.role !== "assistant" || m.source?.kind !== "model" ||
@@ -259,8 +263,23 @@ function localToolReplay(message, replay, marker, history, index) {
   if (!present(source.provider) || !/^chatgpt-[a-zA-Z0-9_-]+$/.test(source.provider) ||
       source.model !== "gpt-6.3-astra" || !only(replay, localEnvelope) || !only(marker, localMarker) ||
       !present(marker.accountGeneration) || !replayContent(message)) return false;
-  if (!Object.hasOwn(marker, "afterToolV1")) return content.some(b => b.type === "tool-call");
-  return present(marker.afterToolV1) && matchingTool(source, marker, history, index);
+  const calls = new Set();
+  for (const block of content) {
+    if (block.type !== "tool-call") continue;
+    if (calls.has(block.id)) return false;
+    calls.add(block.id);
+  }
+  if (Object.hasOwn(marker, "afterToolV1")) {
+    if (!present(marker.afterToolV1) || !matchingTool(source, marker, history, index)) return false;
+  } else if (!calls.size) return false;
+  // A newly committed tool call has no results yet. Before the next send,
+  // verify the outgoing batch even if no continuation marker ever arrives.
+  if (!calls.size || !Array.isArray(history)) return true;
+  if (!Number.isSafeInteger(index)) return false;
+  for (let i = index + 1; history[i]?.role === "tool"; i++) {
+    if (!calls.delete(toolResultId(history[i]))) return false;
+  }
+  return calls.size === 0;
 }
 
 export function prefixReplyApi(source) {
@@ -299,6 +318,15 @@ export function opaquePrefixMessage(message, history, index, route) {
     blocks.some((b, i) => !b || b.type !== content[i]?.type || signed(b));
 }
 
+// Some max-tokens attempts carry an API but leave no message on the wire.
+// Require the host's omission and keep all independent replay restrictions.
+export function invisibleAttempt(session, event) {
+  const m = event?.data?.message;
+  return event?.type === "assistant/message" && event.surfaceOp === "append" &&
+    m?.role === "assistant" && Array.isArray(m.content) && !m.content.length &&
+    session.deriveEventMessage?.(event) === null && !opaquePrefixMessage(m, session, event.seq);
+}
+
 // Native compaction can hide the only evidence of a custom adapter. Check
 // recent committed events, once per checkpoint/route, without retaining text.
 function priorRoute(session, provider, model) {
@@ -317,11 +345,12 @@ function priorRoute(session, provider, model) {
     const message = e.data?.message, source = message?.source;
     // One provider can serve models backed by different replay protocols.
     if (source?.kind !== "model" || source.provider !== provider || source.model !== model) continue;
-    const api = prefixReplyApi(source);
+    if (invisibleAttempt(session, e)) continue;
     if (opaquePrefixMessage(message, session, i, result)) {
       result.guarded = true;
       break;
     }
+    const api = prefixReplyApi(source);
     if (!e.data.interrupted && message.content?.length) result.seen = true;
     if (api && !result.api) result.api = api;
   }
@@ -348,15 +377,17 @@ export function prefixRoute(engine, agent, options) {
   }
   // Unknown transports need evidence from this exact provider/model pair.
   if (!prior.seen && !["deepseek-account", "deepseek", "openai-completions"].includes(api ?? provider)) return;
-  const route = { provider, model, api: api ?? "" };
-  // An undeclared API may first appear in a reply after the cut. Keep this
-  // evidence local to the request, never in the cached pre-checkpoint scan.
-  const messages = options.messages ?? [];
-  for (let i = 0; i < messages.length; i++) {
+  return { provider, model, api: api ?? "" };
+}
+
+// An undeclared API may first appear in a reply after the cut. Pin it only
+// on this dispatch's route, never in the cached pre-checkpoint scan.
+export function checkPrefixHistory(route, messages, start = 0) {
+  for (let i = start; i < messages.length; i++) {
     const m = messages[i], source = m?.source;
-    if (opaquePrefixMessage(m, messages, i, route)) return;
+    if (opaquePrefixMessage(m, messages, i, route)) return false;
     if (!route.api && m?.role === "assistant" && source?.kind === "model" &&
-        source.provider === provider && source.model === model) route.api = prefixReplyApi(source) ?? "";
+        source.provider === route.provider && source.model === route.model) route.api = prefixReplyApi(source) ?? "";
   }
-  return route;
+  return true;
 }
