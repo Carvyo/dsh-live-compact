@@ -3491,25 +3491,31 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     const helper2 = captureOwnedToolResult({ dir: join(h.root, "r13-hash-helper"), root: h.root, toolCallId: id2, text: body2 });
     let contended = false;
     let landed = false;
+    let winnerRaw, winnerMeta;
     const origLink2 = fs.linkSync;
-    // On NTFS the pre-open lstat observes absence first.
+    // Windows can stop at the ACL preflight, before readExistingSafe. Publish
+    // the sidecar just after the real first miss, then propagate that miss.
     const metaLookup = process.platform === "win32" ? "lstatSync" : "openSync";
     const origOpen2 = fs[metaLookup];
     const linkRace = t.mock.method(fs, "linkSync", (src, dst) => {
       if (!contended && String(dst).endsWith(rawName(id2))) {
         contended = true;
         writeFileSync(raw2, body2, { mode: 0o600 });
+        winnerRaw = shadowFileIdentity(raw2);
       }
       return origLink2(src, dst);
     });
     const openRace = t.mock.method(fs, metaLookup, (p, ...args) => {
-      if (contended && !landed && String(p).endsWith(`${rawName(id2)}.meta.json`) &&
-          (process.platform !== "win32" || new Error().stack.includes("readExistingSafe"))) {
-        landed = true;
-        writeFileSync(meta2, JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { mode: 0o600 });
-        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      try {
+        return origOpen2.call(fs, p, ...args);
+      } catch (error) {
+        if (contended && !landed && error.code === "ENOENT" && String(p).endsWith(`${rawName(id2)}.meta.json`)) {
+          landed = true;
+          writeFileSync(meta2, JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { mode: 0o600 });
+          winnerMeta = shadowFileIdentity(meta2);
+        }
+        throw error;
       }
-      return origOpen2.call(fs, p, ...args);
     });
     syncBuiltinESMExports();
     unlinkSync(lockFile);
@@ -3526,7 +3532,12 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     assert.equal(enoentFirst.ok, false);
     assert.equal(enoentFirst.reason, "missing-meta", "readFileSync ENOENT must never be misclassified as bad-meta even if meta lands right after");
     assert.equal(enoentFirst.retryable, true);
+    assert.ok(winnerRaw && winnerMeta);
+    assert.equal(shadowAccessFused(), false);
     assert.equal(engine.captureOne(f.session, ev2).ok, true, "retry after ENOENT race must succeed");
+    assert.equal(shadowFileIdentity(raw2), winnerRaw);
+    assert.equal(shadowFileIdentity(meta2), winnerMeta);
+    assert.equal(readFileSync(raw2, "utf8"), body2);
   } finally {
     if (existsSync(lockFile)) unlinkSync(lockFile);
   }

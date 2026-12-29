@@ -327,23 +327,25 @@ function snapshotAncestorChain(dir, dirStat) {
 
 // Both members of the pair can disappear between discovery and either
 // Windows ACL probe. Only beforeAcl can confirm absence under this parent.
-function tightenRawPair(file, access, rawParentId) {
-  if (tightenShadow(file, "file", { ...access, rawParentId }) === false) return false;
+// Keep the failed member so a competing writer can distinguish a late sidecar.
+function rawPairAccessMiss(file, access, rawParentId) {
+  if (tightenShadow(file, "file", { ...access, rawParentId }) === false) return "missing-file";
   const meta = `${file}.meta.json`;
   const absent = pathDefinitelyAbsent(meta);
-  if (absent && ((access.platform ?? process.platform) !== "win32" || access.runner)) return true;
+  if (absent && ((access.platform ?? process.platform) !== "win32" || access.runner)) return;
   // Even a first-probe miss needs beforeAcl's parent check on Windows.
   // Do not read a sidecar that appeared only after that miss.
   const secured = tightenShadow(meta, "file", {
     ...access, rawParentId, allowSharedFileDisplacement: !isShadowRootOwned(),
   });
-  return secured !== false && !absent;
+  if (secured === false || absent) return "missing-meta";
 }
 
 // Restart recovery is read-only: never manufacture an original from the surface.
 // Resolve only the requested ID, with the same permissions/meta checks as capture.
 export function readRawToolResult({
   dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false, eventText,
+  publishConflict = false,
 }) {
   const base = rawName(toolCallId);
   const file = join(dir, base);
@@ -364,7 +366,7 @@ export function readRawToolResult({
         const readBase = join(`/proc/self/fd/${dirFd}`, base);
         if (tighten) {
           ensureShadowDir(dir, access);
-          if (!tightenRawPair(file, access, expectedDirIdentity))
+          if (rawPairAccessMiss(file, access, expectedDirIdentity))
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(readBase, toolCallId, { includeText });
@@ -411,7 +413,7 @@ export function readRawToolResult({
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
           }
           ensureShadowDir(dir, access);
-          if (!tightenRawPair(file, access, expectedDirIdentity))
+          if (rawPairAccessMiss(file, access, expectedDirIdentity))
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(file, toolCallId, { includeText });
@@ -479,8 +481,10 @@ export function readRawToolResult({
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
     }
     ensureShadowDir(dir, access);
-    if (!tightenRawPair(file, access, rawParentId))
-      return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+    const miss = rawPairAccessMiss(file, access, rawParentId);
+    // Recall treats a retired pair as missing. On EEXIST the winner may
+    // still be publishing its metadata. Never reopen either file on a miss.
+    if (miss) return { ok: false, reason: publishConflict ? miss : "missing-file", toolCallId, retryable: true };
   }
   return readExistingSafe(file, toolCallId, { includeText });
 }
@@ -1077,7 +1081,7 @@ function captureToolResultLocked({
       if (!isShadowRootOwned() && pathDefinitelyAbsent(metaPath)) {
         return { ok: false, reason: "missing-meta", toolCallId, retryable: true };
       }
-      const existing = readProtectedExisting();
+      const existing = readRawToolResult({ dir, toolCallId, access, publishConflict: true });
       if (existing.ok) {
         const mismatch = verifyExistingAgainstBody(existing);
         if (mismatch) return mismatch;
