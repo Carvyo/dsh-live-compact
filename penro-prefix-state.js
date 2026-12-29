@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { opaquePrefixMessage } from "./penro-route.js";
+import { opaquePrefixMessage, prefixReplyApi } from "./penro-route.js";
 import { readRecord, savePrefixRecord } from "./penro-session-file.js";
 
 // DSH persists the native history, not our wire order. A valid receipt must
@@ -7,7 +7,7 @@ import { readRecord, savePrefixRecord } from "./penro-session-file.js";
 const live = new WeakMap();
 const digest = fields => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 const fingerprint = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-const routeKey = ({ provider, model, api }) => digest([provider, model, api]);
+const routeKey = (route, api = route.api) => digest([route.provider, route.model, api]);
 const orderKey = stable => digest(stable.map(m => [m.source.kind, m.id]));
 const sameCut = (session, entry) => session.surface?.nodes?.[1] === entry.cut;
 
@@ -49,6 +49,10 @@ function replyStamp(session, proof, event, partial = false) {
       (partial ? interrupted !== true : interrupted) || m?.role !== "assistant" || !Array.isArray(m.content) || !m.content.length ||
       !Number.isSafeInteger(turn) || !Number.isSafeInteger(step) || typeof m.id !== "string" || !m.id ||
       m.source?.kind !== "model" || !m.source.provider || !m.source.model || opaquePrefixMessage(m, session, event.seq)) return;
+  // Older v2 stamps did not check the reply's API. A short summary may
+  // omit this message, so also verify its evidence against the saved route.
+  const api = prefixReplyApi(m.source);
+  if (api && proof.route !== routeKey(m.source, api)) return;
   return digest([proof.key, proof.route, proof.order, event.seq, turn, step, m.id, m.source.provider, m.source.model]);
 }
 
@@ -94,6 +98,16 @@ export function leavePrefix(session, message, state, engine) {
   entry.status = { state };
 }
 
+// A route or ownership guard can fall back before the adapter is called.
+// Block summaries in flight, but only retire an established order if the
+// fallback actually adds visible history. Partial retry grants never transfer.
+export function fallbackPrefix(session, message, state, engine) {
+  const entry = checkpoint(session, message);
+  if (!engine || entry.retry || !current(session, entry)) return leavePrefix(session, message, state, engine);
+  entry.pending = { fallback: true, from: session.seq, binding: { owner: new WeakRef(engine) } };
+  entry.status = { state };
+}
+
 export function mayProject(session, message, engine) {
   const entry = checkpoint(session, message);
   // A warm rejection is sticky for this checkpoint. A negative lookup is
@@ -121,15 +135,27 @@ function activeStep(session, cut) {
   }
 }
 
+// A bounded request may not include the last reply. When no declaration
+// is available, use the API from that already verified receipt, if any.
+function requestApi(session, route, prior) {
+  if (route.api || !prior) return route.api;
+  return prefixReplyApi(session.eventAt(prior.through)?.data?.message?.source) ?? "";
+}
+
 export function stagePrefix(session, message, stable, route, binding) {
   const entry = checkpoint(session, message);
-  const order = orderKey(stable), target = routeKey(route);
+  const order = orderKey(stable);
   const prior = entry.retry ?? entry.proof;
+  const api = requestApi(session, route, prior);
   const owner = binding?.owner?.deref();
-  if ((prior && (prior.order !== order || prior.route !== target)) ||
+  if ((prior && prior.order !== order) ||
       (entry.retry && (!owner || entry.retry.owner.deref() !== owner ||
         entry.retry.agent.deref() !== binding.agent.deref() || entry.retry.active.deref() !== binding.active.deref()))) {
     leavePrefix(session, message, "waiting", owner);
+    return false;
+  }
+  if (prior && prior.route !== routeKey(route, api)) {
+    fallbackPrefix(session, message, "waiting", owner);
     return false;
   }
   const step = activeStep(session, entry.cut);
@@ -138,7 +164,7 @@ export function stagePrefix(session, message, stable, route, binding) {
     return false;
   }
   entry.pending = {
-    ...step, from: session.seq, order, target, binding, provider: route.provider, model: route.model,
+    ...step, from: session.seq, order, binding, provider: route.provider, model: route.model, api,
     instructions: stable.some(m => m.source.kind === "agent-instructions"),
     skills: stable.some(m => m.source.kind === "skill-catalog"),
   };
@@ -161,21 +187,27 @@ function settle(session, event, engine) {
     return;
   }
   entry.pending = undefined;
-  const { binding, instructions, skills, order, target } = pending;
+  const { binding, instructions, skills, order } = pending;
   const { message, turn, step, interrupted } = event.data ?? {};
+  if (message?.content?.length === 0) return; // same visibility rule as hasReply()
+  if (pending.fallback) {
+    if (sameCut(session, entry)) clearGrant(session, entry, engine);
+    return;
+  }
   const agent = binding.agent.deref();
   if (!sameCut(session, entry) || event.seq !== session.seq - 1 || turn !== pending.turn || step !== pending.step ||
       message?.source?.provider !== pending.provider || message.source.model !== pending.model ||
       agent?.session !== session || (!interrupted && binding.signal?.deref()?.aborted) ||
       !binding.active.deref()?.(engine, agent)) return;
-  if (opaquePrefixMessage(message, session, event.seq)) {
+  if (opaquePrefixMessage(message, session, event.seq, pending)) {
     // The reply revealed a replay constraint after dispatch. Retire any
     // earlier grant, but keep the actual request order for the dock.
     clearGrant(session, entry, engine);
     entry.status = { state: "guarded", lastReordered: true, instructions, skills };
     return;
   }
-  const proof = { v: 2, key: entry.key, order, route: target, through: event.seq };
+  const api = pending.api || prefixReplyApi(message.source) || "";
+  const proof = { v: 2, key: entry.key, order, route: routeKey(pending, api), through: event.seq };
   proof.stamp = replyStamp(session, proof, session.eventAt(event.seq), interrupted);
   if (!proof.stamp || proof.stamp !== replyStamp(session, proof, event, interrupted)) return;
   if (interrupted) {
@@ -199,8 +231,8 @@ export function confirmedPrefix(session, message, stable, route, engine, agent) 
   const { binding, proof } = entry;
   if (binding && (binding.owner.deref() !== engine || binding.agent.deref() !== agent ||
       !binding.active.deref()?.(engine))) return false;
-  return !entry.pending && proof?.route === routeKey(route) &&
-    proof.order === orderKey(stable) && current(session, entry);
+  return !entry.pending && proof?.order === orderKey(stable) && current(session, entry) &&
+    proof.route === routeKey(route, requestApi(session, route, proof));
 }
 
 // Dock reads never perform disk I/O, activate a child, or expose identifiers.

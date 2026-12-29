@@ -223,7 +223,7 @@ function nativeReplay(message, replay, response) {
 // For a batch, afterToolV1 refers to the last result, not the first call.
 function matchingTool(source, marker, history, index) {
   if (!history || !Number.isSafeInteger(index)) return false;
-  let found = false;
+  const results = new Set();
   for (let i = index - 1; i >= Math.max(0, index - 4096); i--) {
     let m;
     if (Array.isArray(history)) m = history[i];
@@ -236,14 +236,20 @@ function matchingTool(source, marker, history, index) {
     }
     if (m?.role === "tool") {
       if (m.source?.kind !== "tool" || m.source.callId !== m.toolCallId ||
-          !present(m.toolCallId) || (!found && m.toolCallId !== marker.afterToolV1)) return false;
-      found = true;
+          !present(m.toolCallId) || results.has(m.toolCallId) ||
+          (!results.size && m.toolCallId !== marker.afterToolV1)) return false;
+      results.add(m.toolCallId);
       continue;
     }
-    return found && m?.role === "assistant" && m.source?.kind === "model" &&
-      m.source.provider === source.provider && m.source.model === source.model &&
-      m.source.replayState?.response?.accountGeneration === marker.accountGeneration &&
-      Array.isArray(m.content) && m.content.some(b => b?.type === "tool-call" && b.id === marker.afterToolV1);
+    if (!results.size || m?.role !== "assistant" || m.source?.kind !== "model" ||
+        m.source.provider !== source.provider || m.source.model !== source.model ||
+        m.source.replayState?.response?.accountGeneration !== marker.accountGeneration ||
+        !Array.isArray(m.content)) return false;
+    // Results may finish out of order. Every advertised ID must occur exactly once.
+    for (const block of m.content) {
+      if (block?.type === "tool-call" && !results.delete(block.id)) return false;
+    }
+    return results.size === 0;
   }
   return false;
 }
@@ -257,6 +263,17 @@ function localToolReplay(message, replay, marker, history, index) {
   return present(marker.afterToolV1) && matchingTool(source, marker, history, index);
 }
 
+export function prefixReplyApi(source) {
+  const api = source?.replayState?.response?.api ?? adapter(source);
+  return present(api) ? api.trim().toLowerCase() : undefined;
+}
+
+function incompatibleApi(raw, expected) {
+  if (!present(raw)) return true;
+  const api = raw.trim().toLowerCase();
+  return replayBound(api) || (!!expected && api !== expected);
+}
+
 // Only a recognized, aligned, unbound replay envelope can cross a projection.
 // The same check applies to retained history and to the newly received reply.
 export function opaquePrefixMessage(message, history, index, route) {
@@ -265,7 +282,8 @@ export function opaquePrefixMessage(message, history, index, route) {
   if (!Array.isArray(content) || protectedMessage(message) || content.some(signed)) return true;
   const replay = source?.replayState;
   const api = adapter(source);
-  if (api != null && (!present(api) || replayBound(api.trim().toLowerCase()))) return true;
+  const expected = route && route.provider === source?.provider && route.model === source?.model ? route.api : undefined;
+  if (api != null && incompatibleApi(api, expected)) return true;
   if (replay == null) return false;
   const { response, blocks } = replay;
   if (source.kind !== "model" || !record(replay) || !record(response)) return true;
@@ -276,7 +294,7 @@ export function opaquePrefixMessage(message, history, index, route) {
   }
   return response.kind !== "pi-ai" || response.version !== 2 ||
     response.provider !== source.provider || response.model !== source.model ||
-    response.prefixDigest != null || !present(response.api) || replayBound(response.api.trim().toLowerCase()) ||
+    response.prefixDigest != null || incompatibleApi(response.api, expected || api?.trim().toLowerCase()) ||
     !Array.isArray(blocks) || blocks.length !== content.length ||
     blocks.some((b, i) => !b || b.type !== content[i]?.type || signed(b));
 }
@@ -299,13 +317,13 @@ function priorRoute(session, provider, model) {
     const message = e.data?.message, source = message?.source;
     // One provider can serve models backed by different replay protocols.
     if (source?.kind !== "model" || source.provider !== provider || source.model !== model) continue;
-    const api = source.replayState?.response?.api ?? adapter(source);
-    if (opaquePrefixMessage(message, session, i) || (api && result.api && api.trim().toLowerCase() !== result.api)) {
+    const api = prefixReplyApi(source);
+    if (opaquePrefixMessage(message, session, i, result)) {
       result.guarded = true;
       break;
     }
     if (!e.data.interrupted && message.content?.length) result.seen = true;
-    if (api && !result.api) result.api = api.trim().toLowerCase();
+    if (api && !result.api) result.api = api;
   }
   priorRoutes.set(session, result);
   return result;
@@ -330,5 +348,15 @@ export function prefixRoute(engine, agent, options) {
   }
   // Unknown transports need evidence from this exact provider/model pair.
   if (!prior.seen && !["deepseek-account", "deepseek", "openai-completions"].includes(api ?? provider)) return;
-  return { provider, model, api: api ?? "" };
+  const route = { provider, model, api: api ?? "" };
+  // An undeclared API may first appear in a reply after the cut. Keep this
+  // evidence local to the request, never in the cached pre-checkpoint scan.
+  const messages = options.messages ?? [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i], source = m?.source;
+    if (opaquePrefixMessage(m, messages, i, route)) return;
+    if (!route.api && m?.role === "assistant" && source?.kind === "model" &&
+        source.provider === provider && source.model === model) route.api = prefixReplyApi(source) ?? "";
+  }
+  return route;
 }

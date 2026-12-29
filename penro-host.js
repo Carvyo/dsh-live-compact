@@ -2,8 +2,8 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { agentLoopMarkers } from "./adapter.js";
 import { compactPrefixMessages } from "./compact-prefix.js";
-import { confirmedPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
-import { opaquePrefixMessage, prefixRoute } from "./penro-route.js";
+import { confirmedPrefix, fallbackPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
+import { prefixRoute } from "./penro-route.js";
 import { hybridSettings, routeSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
@@ -252,8 +252,7 @@ function permitPrefix(engine, agent, state, options) {
       options.signal?.aborted || options.sessionId !== agent.session.id ||
       routeSettings(engine.liveConfig).appendOnlyReasoningGuard === "on" ||
       nativeRoute(engine.liveConfig, options) || continuing(options) || continuing(agent.options) ||
-      continuing(agent.session.requestHeader?.()?.config) || continuing(agent.session.requestContext?.()) ||
-      options.messages.some((m, i) => opaquePrefixMessage(m, options.messages, i, options))) return false;
+      continuing(agent.session.requestHeader?.()?.config) || continuing(agent.session.requestContext?.())) return false;
   return prefixRoute(engine, agent, options);
 }
 
@@ -265,7 +264,7 @@ function prefixRequest(engine, agent, state, options, request, markers, active, 
   // at a different point in the host's stream or issue an extra model call.
   const route = scope?.first === 0 && active(engine) && permitPrefix(engine, agent, state, options);
   if (!route) {
-    leavePrefix(session, checkpoint, "guarded", original(engine));
+    fallbackPrefix(session, checkpoint, "guarded", original(engine));
     return request;
   }
   if (!mayProject(session, checkpoint, original(engine))) return request;
@@ -284,7 +283,7 @@ function prefixRequest(engine, agent, state, options, request, markers, active, 
     projected = Object.freeze(markers.markAgentLoopRequest({ ...request, messages }));
   } catch { /* A host marker that cannot be copied must not alter dispatch. */ }
   if (projected?.messages !== messages || projected.sessionId !== session.id) {
-    leavePrefix(session, checkpoint, "guarded", original(engine));
+    fallbackPrefix(session, checkpoint, "guarded", original(engine));
     return request;
   }
   if (!stagePrefix(session, checkpoint, stable, route, {
