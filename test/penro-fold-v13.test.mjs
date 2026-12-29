@@ -389,6 +389,117 @@ for (const count of [0, 19, 20, 21]) test(`v13: find reports the ${count}-match 
   assert.equal(result.hint, count >= 20 ? "Showing first 20 matches; narrow queries to see more." : undefined);
 });
 
+test("find reserves a group per literal without widening the search scope or changing surface order", async t => {
+  const x = await setup(t, { localCut: false });
+  const common = "All tests passed", rare = "日语路径写入失败", other = "permission denied";
+  x.begin();
+  for (let i = 0; i < 20; i++) x.round("ok-" + i, common + " " + i);
+  x.round("rare", common + " ".repeat(120) + rare);
+  x.round("again", common);
+  x.round("other", other);
+  x.end();
+  x.begin("Current");
+  x.round("protected", "not yet settled for search");
+  const find = queries => x.context({ action: "find", queries });
+  const first = await find([common]);
+  assert.deepEqual(await find([common, common]), first);
+  assert.deepEqual(await find([common, "not yet settled for search"]), first);
+  const result = await find([common, rare, other]);
+  assert.deepEqual(await find([other, rare, common]), result);
+  assert.equal(result.truncated, true);
+  assert.doesNotMatch(result.hint, /first 20/);
+  assert.equal(result.matches.length, 20);
+  assert.deepEqual(result.matches.slice(0, 18), first.matches.slice(0, 18));
+  assert.ok(result.matches[18].cue.includes(rare));
+  assert.ok(result.matches[19].cue.includes(other));
+  assert.equal(new Set(result.matches.map(m => m.id)).size, 20);
+});
+
+test("find protects a rare twentieth group and keeps one result for simultaneous tool calls", async t => {
+  const x = await setup(t, { localCut: false, penroPreset: "experimental" });
+  const queries = Array.from({ length: 8 }, (_, i) => "词条" + i);
+  x.begin();
+  for (let i = 0; i < 19; i++) x.round("usual-" + i, queries[0]);
+  x.round("twentieth", queries[1]);
+  outerCall(x, { id: "batch", name: "read", siblings: queries.slice(2).map((query, i) =>
+    ({ id: "read-" + i, name: "read", arguments: JSON.stringify({ path: "📄".repeat(60) + query }) })) }).finish();
+  x.end();
+  x.begin();
+  const { matches, truncated } = await x.context({ action: "find", queries });
+  assert.equal(truncated, true);
+  assert.equal(matches.length, 20);
+  assert.ok(matches[18].cue.includes(queries[1]));
+  const cue = matches[19].cue;
+  assert.ok(cue.length <= 95 && cue.isWellFormed());
+  assert.ok(queries.slice(2).every(q => cue.includes(q)));
+});
+
+test("find keeps bounded Unicode excerpts for separated hits in one group and at both edges", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  x.round("left", "🙂".repeat(20) + "异常" + "🙂".repeat(60));
+  x.round("right", "t".repeat(45) + "mark!" + "🙂".repeat(40));
+  x.round("pair", "一回目" + "🙂".repeat(100) + "二回目");
+  x.end();
+  x.begin();
+  const { matches } = await x.context({ action: "find", queries: ["异常", "mark!", "二回目", "一回目"] });
+  assert.equal(matches.length, 3);
+  for (const { cue } of matches) {
+    assert.ok(cue.isWellFormed() && cue.length <= 95);
+    assert.ok(!cue.includes("�"));
+  }
+  assert.ok(matches[0].cue.includes("异常"));
+  assert.ok(matches[1].cue.includes("mark!"));
+  assert.match(matches[2].cue, /一回目.*二回目/);
+});
+
+test("find spends the cue on full literals before context, including repeated and paper hits", async t => {
+  const long = "TypeError: Cannot read properties of undefined (reading 'rows')";
+  const exact = "x".repeat(91) + "🚀尾!";
+  const gap = "🚀".repeat(110);
+  for (const penroPreset of ["latest", "paper-v1"]) {
+    const x = await setup(t, { localCut: false, penroPreset });
+    x.begin();
+    x.round("one", gap + long + gap + "终止" + gap);
+    x.round("two", gap + long + gap + exact + gap);
+    x.end();
+    x.begin("Current");
+    const find = async queries => (await x.context({ action: "find", queries })).matches.map(m => m.cue);
+    const single = await find([long]);
+    assert.equal(single.length, 2);
+    assert.ok(single.every(s => s.includes(long) && s.length <= 95 && s.isWellFormed()));
+    assert.deepEqual(await find([exact]), [exact]);
+    if (penroPreset === "latest") {
+      assert.deepEqual(await find(["🚀尾!", exact]), [exact]);
+      for (const queries of [[long, "终止"], ["终止", long, "终止"]]) {
+        const [first] = await find(queries);
+        assert.ok(first.length <= 95 && first.isWellFormed());
+        assert.ok(first.includes(long) && first.includes("终止"));
+      }
+    }
+  }
+});
+
+test("find keeps late same-prefix identifiers distinct and sanitizes oversized cues", async t => {
+  const x = await setup(t, { localCut: false });
+  const paths = Array.from({ length: 7 }, (_, i) => "bad-path-00" + (i + 1));
+  const long = "<private>\n" + "🚀".repeat(90) + "end-001";
+  x.begin();
+  for (let i = 0; i < 20; i++) x.round("ok-" + i, "success");
+  x.round("paths", paths.join(" ".repeat(180)));
+  x.round("long", long + " ".repeat(100) + "短词");
+  x.end();
+  x.begin("Current");
+  const { matches } = await x.context({ action: "find", queries: ["success", ...paths] });
+  assert.equal(matches.length, 20);
+  const tail = matches.at(-1).cue;
+  assert.ok(tail.length <= 95 && paths.every(p => tail.includes(p)));
+  const { matches: [hit] } = await x.context({ action: "find", queries: [long, "短词"] });
+  assert.ok(hit.cue.length <= 95 && hit.cue.isWellFormed());
+  assert.doesNotMatch(hit.cue, /[<>\n�]/);
+  assert.match(hit.cue, /private.*….*end-001.*短词/);
+});
+
 for (const count of [20, 21]) test(`v13: paper-v1 keeps its ${count}-match search contract`, async (t) => {
   const x = await setup(t, { localCut: false, penroPreset: "paper-v1" });
   x.begin();

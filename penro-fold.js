@@ -55,7 +55,8 @@ function foldCheckpoint(pairing, compactionId, text, directory) {
   return pairing.checkpoint(summary, { kind: "spine-fold", compactionId, foldId: compactionId });
 }
 
-const cue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim().slice(0, 95);
+const cleanCue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim();
+const cue = (s) => cleanCue(s).slice(0, 95);
 const checkpoint = (m) => isCheckpointKind(m?.source?.kind);
 const calls = (m) => m?.content?.filter((b) => b.type === "tool-call") ?? [];
 const content = (m) =>
@@ -65,6 +66,47 @@ const content = (m) =>
     )
     .join("\n") ?? "";
 const groupId = (kind, seq) => (kind === "summary" ? "x" : "r") + String(seq).padStart(6, "0");
+
+// Spend the 95 UTF-16 units on matched text before surrounding context.
+function searchCue(text, hits) {
+  const safe = s => s.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "").toWellFormed();
+  const terms = [];
+  for (const { index, query } of hits.sort((a, b) => a.index - b.index)) {
+    const end = index + query.length, prior = terms.at(-1);
+    if (prior && index <= prior.end && Math.max(prior.end, end) - prior.index <= 95)
+      prior.end = Math.max(prior.end, end);
+    else terms.push({ index, end });
+  }
+  for (const t of terms) t.word = safe(cleanCue(text.slice(t.index, t.end)));
+  const excerpt = ({ index, end, word }, extra, before) => {
+    const start = Math.max(0, index - before);
+    return safe(cleanCue(text.slice(start, end + extra)).slice(0, word.length + extra));
+  };
+  const spare = 95 - terms[0].word.length;
+  if (spare >= 0) {
+    const first = excerpt(terms[0], spare, Math.min(35, spare));
+    if (terms.every(t => first.includes(t.word))) return first;
+  }
+  const size = terms.reduce((sum, t) => sum + t.word.length, 0);
+  const separator = size + 3 * (terms.length - 1) <= 95 ? " … " : "…";
+  let budget = 95 - separator.length * (terms.length - 1);
+  if (size <= budget) {
+    const extra = Math.floor((budget - size) / terms.length);
+    return terms.map(t => excerpt(t, extra, Math.floor(extra / 2))).join(separator);
+  }
+  // Reserve short hits in full. Elide long ones in the middle so identifiers
+  // differing only in their suffix remain distinguishable.
+  const shortest = [...terms].sort((a, b) => a.word.length - b.word.length);
+  for (const [i, t] of shortest.entries()) {
+    const width = Math.floor(budget / (terms.length - i));
+    if (t.word.length > width) {
+      const head = Math.floor((width - 1) / 2);
+      t.word = safe(t.word.slice(0, head)) + "…" + safe(t.word.slice(head + 1 - width));
+    }
+    budget -= t.word.length;
+  }
+  return terms.map(t => t.word).join(separator);
+}
 
 // The suffix boundary keeps js/json/jsonl and c/cpp distinct.
 // Preserve drive letters and 8.3 components so vault checks see the full path.
@@ -1203,17 +1245,34 @@ export class PenroSessionController {
       const latest = groups.findLastIndex((g) => g.kind === "user");
       const paper = this.policy.settings.preset === "paper-v1";
       const matches = [];
-      let truncated = false;
+      // Protect at most eight first-hit groups. Once full, scan only for
+      // missing literals, replacing the last unreserved result in order.
+      const missing = new Set(paper ? [] : queries), reserved = new Set();
+      let truncated = false, replaced = false;
       for (const [i, g] of groups.entries()) {
         if (!g.complete || g.kind === "user" || (i >= latest && !this.grant?.allowed.has(g.id))) continue;
         const text = g.messages.map(content).join("\n");
-        const index = queries.map((q) => text.indexOf(q)).find((n) => n >= 0);
-        if (index != null) {
-          matches.push({ id: g.id, tokens: g.tokens, cue: cue(text.slice(Math.max(0, index - 35), index + 90)) });
-          if (!paper && matches.length === 20) {
-            truncated = true;
-            break;
-          }
+        const fresh = [];
+        let first;
+        for (const query of truncated ? missing : queries) {
+          const at = text.indexOf(query);
+          if (at < 0) continue;
+          const hit = { index: at, query };
+          first ??= hit;
+          if (missing.delete(query)) fresh.push(hit);
+          if (!missing.size) break;
+        }
+        if (!first) continue;
+        if (truncated) {
+          matches.splice(matches.findLastIndex(m => !reserved.has(m)), 1);
+          replaced = true;
+        }
+        const match = { id: g.id, tokens: g.tokens, cue: searchCue(text, fresh.length ? fresh : [first]) };
+        matches.push(match);
+        if (fresh.length) reserved.add(match);
+        if (!paper && matches.length === 20) {
+          truncated = true;
+          if (!missing.size) break;
         }
       }
       if (paper && matches.length > 20)
@@ -1226,9 +1285,10 @@ export class PenroSessionController {
         this.grant.retryStep = active.start;
         this.grant.searchId = exec.callId;
       }
-      return truncated
-        ? { matches, truncated: true, hint: "Showing first 20 matches; narrow queries to see more." }
-        : { matches };
+      if (!truncated) return { matches };
+      const hint = replaced ? "Showing 20 matches across queries. Narrow queries to see more."
+        : "Showing first 20 matches; narrow queries to see more.";
+      return { matches, truncated: true, hint };
     }
     if (!["fold", "replace"].includes(action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
