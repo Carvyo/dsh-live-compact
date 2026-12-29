@@ -4467,8 +4467,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         outcome = true;
         return outcome;
       }
-      const jobs = collectJobs(ev);
-      const calls = indexToolCalls(ev);
       let enteredMaintenance = false;
       let stoodDown = false;
       let cancelled = false;
@@ -4589,6 +4587,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             phase: "cut-skip", reason, trigger: midTurn ? "mid-turn" : "turn-end",
             stepEndSeq: options.stepEndSeq ?? reservation?.seq, drain,
           });
+          let jobs, calls;
           let maintenanceFailed = false;
           for (let pass = 0; pass < 8; pass += 1) {
             const measured = measurement;
@@ -4610,6 +4609,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const diagnostics = {};
             const tables = (state.preset ?? hybridSettings(this.liveConfig).penroPreset) !== "paper-v1"
               ? retainedTables(agent.session, measured, state.penro?.contextWindow) : undefined;
+            // Index the original snapshot only when selecting a span. Later
+            // passes reuse both indexes even as cuts change the live surface.
+            jobs ??= collectJobs(ev);
+            calls ??= indexToolCalls(ev);
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               midTurn,
               turnEnd,
