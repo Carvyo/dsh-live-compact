@@ -41,7 +41,7 @@ class HeldWorker extends FakeWorker {
     const { id, payload } = this.posts[index];
     enter(`HeldWorker.acknowledge(${index}) ${payload.operation}`);
     const reply = await this.replies.get(id).promise;
-    assert.equal(reply.ok, true);
+    assert.equal(reply.ok, true, `${payload.operation} ${index}: ${reply.error?.code ?? "worker failed"}`);
     assert.ok(reply.result);
     this.emit("message", reply);
   }
@@ -146,7 +146,7 @@ try {
   enter("deferred metrics setup");
   const { setup } = await import("../helpers/hybrid.mjs");
   const { archiveIngress } = await import("../../penro-vault.js");
-  const { shadowFileIdentity } = await import("../../shadow.js");
+  const { shadowFileStamp } = await import("../../shadow.js");
   const { pendingIngressMetrics } = await import("../../penro-ingress.js");
   const ingress = (x, callId) => x.tools.ctx.waterfall("tools/post-execute", {
     agent: x.agent, callId, name: "bash", arguments: { command: "pwd" }, signal: x.signal,
@@ -156,8 +156,10 @@ try {
     const { id, payload } = worker.posts[index];
     assert.equal(payload.operation, "ingress");
     const pair = archiveIngress(x.session, payload, () => payload.protection);
+    const file = shadowFileStamp(pair.file), meta = shadowFileStamp(pair.meta);
     worker.emit("message", { id, ok: true, result: {
-      ...pair, fileId: shadowFileIdentity(pair.file), metaId: shadowFileIdentity(pair.meta),
+      ...pair, fileId: file.identity, size: file.size, mtimeNs: file.mtimeNs,
+      metaId: meta.identity, metaSize: meta.size, metaMtimeNs: meta.mtimeNs,
     } });
   }
   let dispose;
@@ -212,6 +214,7 @@ try {
     assert.match((await preview).content[0].text, /shadow:ingress:first/);
     const metrics = pendingIngressMetrics();
     assert.ok(metrics);
+    const recallsBefore = owner.engine.stateFor(owner.agent).recallCount ?? 0;
     const read = owner.context({ action: "read", target: "ingress:first#L1-L1" });
     const queued = saveArchive(owner, active, "ingress:queued");
     assert.equal(active.posts.length, 2);
@@ -230,6 +233,11 @@ try {
     assert.equal(pendingIngressMetrics(), metrics);
     if (held) {
       await active.acknowledge(2);
+      // The queued writer may already own the lock when the metrics receipt
+      // wakes the reader. Keep its receipt held through a full event-loop turn.
+      await tick();
+      assert.equal(owner.engine.stateFor(owner.agent).recallCount ?? 0, recallsBefore,
+        "recall must not write decisions while a later ingress is still pending");
       await active.acknowledge(3);
       enter(`${scenario} queued archive`);
       assert.ok((await queued).current());
@@ -243,6 +251,7 @@ try {
     assert.equal(pendingIngressMetrics(), undefined);
     enter(`${scenario} archive read`);
     assert.equal((await read).lines[0].text, "archived line");
+    assert.equal(owner.engine.stateFor(owner.agent).recallCount, recallsBefore + 1);
     assert.equal(owner.engine.inflightSessionSaves.size, 0);
     enter(`${scenario} owner disposal`);
     await disposeOwner();
@@ -335,6 +344,65 @@ try {
     await Promise.all([latest, invalidation]);
     await disposeNew();
     assert.ok(queue.terminated);
+  }
+
+  enter("prefix timeout cannot release an ingress write");
+  {
+    let dispose;
+    const owner = await setup({ after(fn) { dispose = fn; } });
+    owner.begin();
+    const { engine, agent } = owner;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : timer(fn, ms, ...args);
+    try {
+      const receipt = engine.writePrefixReceipt(process.env.SPINE_SHADOW_DIR, "shared", { through: 55 });
+      const save = () => engine.saveIngressAsync(agent, { target: "ingress:pending", body: "pending" });
+      const write = save();
+      const queue = workers.at(-1);
+      async function stillBlocked() {
+        const pending = engine.pendingIngressWrites();
+        assert.ok(pending, "unacknowledged ingress must block recall");
+        const released = await Promise.race([pending.then(() => true), tick().then(() => false)]);
+        assert.equal(released, false);
+      }
+      try {
+        assert.deepEqual(queue.posts.map(p => p.payload.operation), ["prefix-receipt", "ingress"]);
+        timers.shift()();
+        await assert.rejects(receipt, { code: "ESHADOWWORKER" });
+        queue.complete(0);
+        await stillBlocked();
+      } finally {
+        queue.complete(1);
+        await write;
+      }
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const late = save();
+      timers.shift()();
+      await assert.rejects(late, { code: "ESHADOWWORKER" });
+      await stillBlocked();
+      queue.complete(2);
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const stalled = save();
+      timers.shift()();
+      await assert.rejects(stalled, { code: "ESHADOWWORKER" });
+      const exit = Promise.withResolvers();
+      queue.terminate = () => exit.promise;
+      timers.shift()();
+      await stillBlocked();
+      const terminating = engine.pendingIngressWrites();
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await terminating;
+      assert.equal(engine.pendingIngressWrites(), undefined);
+    } finally {
+      globalThis.setTimeout = timer;
+      await dispose();
+    }
   }
 
   enter("prefix receipt timeout and recovery");

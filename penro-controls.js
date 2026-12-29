@@ -119,6 +119,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
     ...(!dock && { l3SinceAttach: { ...controller.l3SinceAttach } }),
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
-    window: controller.contextWindow,
+    window: controller.contextWindow, usableWindow: controller.policy.cfg?.usableWindow,
+    billingRegime: controller.regime, foldCallCount: controller.foldCallCount,
   };
 }

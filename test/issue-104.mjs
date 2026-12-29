@@ -279,6 +279,8 @@ test("104: mixed multi-frame log repairs exactly four legacy quartets only under
   await pressure(official, "one");
   await pressure(official, "two");
   const x = await replay(t, await persist(official), official, "write");
+  // The 53-round repair fixture exceeds the default physical input budget.
+  x.session.requestContext = () => ({ ...x.agent.options, contextWindow: 400000 });
   await work(x, 5, 53);
   const events = x.session.snapshotEvents();
   const cards = checks(x);

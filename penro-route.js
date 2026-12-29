@@ -31,6 +31,13 @@ function protectedMessage(message) {
   });
 }
 
+// A signed item must not hide a later continuation in the same history.
+function observeReplay(session, message, protectedSoFar) {
+  if (message?.role === "assistant" && message.source?.kind === "model" &&
+      continuation(message.source.replayState?.response)) continuations.add(session);
+  return protectedSoFar || protectedMessage(message);
+}
+
 const surfaceChecks = new WeakMap();
 function protectedSurface(session) {
   const surface = session.surface;
@@ -39,14 +46,10 @@ function protectedSurface(session) {
   const generation = surface.contentGeneration ?? surface.replaceGeneration;
   const cached = surfaceChecks.get(session);
   const continuing = generation != null && cached?.generation === generation && cached.count <= nodes.length;
-  if (continuing && cached.protected) return true;
-  let found = false;
+  let found = continuing && cached.protected;
   for (let i = continuing ? cached.count : 0; i < nodes.length; i++) {
     const event = session.eventAt(nodes[i]);
-    if (event?.type === "assistant/message" && protectedMessage(event.data.message)) {
-      found = true;
-      break;
-    }
+    if (event?.type === "assistant/message") found = observeReplay(session, event.data.message, found);
   }
   surfaceChecks.set(session, { generation, count: nodes.length, protected: found });
   return found;
@@ -97,9 +100,11 @@ function plainAssistant(message, matches) {
   return message.content.every(block => block?.type !== "reasoning" && plainReplayBlock(block));
 }
 
-function continuation(route) {
+export function continuation(route) {
   return route?.previousResponseId != null || route?.previous_response_id != null ||
-    route?.conversation != null || route?.conversationId != null || route?.conversation_id != null || route?.store === true;
+    route?.continuationId != null || route?.continuation_id != null ||
+    route?.conversation != null || route?.conversationId != null || route?.conversation_id != null ||
+    (route?.store != null && route.store !== false);
 }
 
 function plainReplay(agent, request, options, selected, matches) {
@@ -129,15 +134,22 @@ function plainReplay(agent, request, options, selected, matches) {
 
 // Track only route identity, surface generation and validation flags, never messages.
 const requests = new WeakMap();
+// A continuation belongs to the session. Surface replacements invalidate
+// plain-replay checks but cannot prove a server-side chain has ended.
+const continuations = new WeakSet();
+export function hasProtectedReplay(session) {
+  const request = requests.get(session);
+  return protectedSurface(session) || continuations.has(session) || request?.protected === true;
+}
+
 export function appendOnlyReason(engine, agent, mode, options, selected, routes = []) {
-  if (mode === "on" || mode === "off") {
-    const previous = requests.get(agent.session);
-    if (previous) previous.checked = undefined;
-    return mode === "on" ? "forced" : null;
-  }
   const { session } = agent;
-  let header;
-  try { header = session.requestHeader?.()?.config ?? session.requestContext?.(); } catch {}
+  let header, context;
+  try {
+    header = session.requestHeader?.()?.config;
+    context = session.requestContext?.();
+    header ??= context;
+  } catch {}
   header ??= agent.options ?? {};
   const generation = session.surface?.contentGeneration ?? session.surface?.replaceGeneration;
   let request = requests.get(session);
@@ -147,7 +159,7 @@ export function appendOnlyReason(engine, agent, mode, options, selected, routes 
       model: options.model ?? header.model,
       api: adapter(options), generation,
       headerProvider: header.provider, headerModel: header.model, headerApi: adapter(header),
-      protected: options.messages?.some(protectedMessage) ?? false,
+      protected: options.messages?.reduce((found, message) => observeReplay(session, message, found), false) ?? false,
     };
     requests.set(session, request);
   } else if (request && (request.generation !== generation || request.headerProvider !== header.provider ||
@@ -155,26 +167,40 @@ export function appendOnlyReason(engine, agent, mode, options, selected, routes 
     requests.delete(session);
     request = undefined;
   }
+  const surfaceProtected = protectedSurface(session);
+  const stateful = [options, agent.options, header, context, selected].some(continuation);
+  if (stateful) continuations.add(session);
+  if (mode === "on") return "forced";
+  if (stateful) return "continuation";
+  const hold = continuations.has(session) ? "continuation" : null;
+  if (hold && (!options || mode === "off" || !routes.length)) return hold;
+  if (mode === "off") {
+    if (request) request.checked = undefined;
+    return null;
+  }
   const current = options ?? selected ?? request ?? header;
   const provider = current.provider ?? header.provider;
   const model = current.model ?? header.model;
   const matches = route => route != null && route.model === model && route.provider === provider;
-  if ((matches(request) && request.protected) || protectedSurface(session)) return "protected-replay";
+  if ((matches(request) && request.protected) || surfaceProtected) return "protected-replay";
   if (!options && request?.checked != null && !matches(request)) return "responses";
-  if (!reasoningModel(model)) return null;
+  if (!reasoningModel(model)) return hold;
   const api = adapter(current) ?? (matches(request) ? request.api : undefined) ??
     (matches(header) ? adapter(header) : undefined) ??
     (matches(agent.options) ? adapter(agent.options) : undefined) ??
     configuredAdapter(engine, provider, model) ?? provider;
   const declared = present(provider) && present(model) && routes.some(matches);
-  if (!/^(?:openai-|magpie-)?responses$/i.test(api)) return declared && api === provider ? "responses" : null;
+  if (!/^(?:openai-|magpie-)?responses$/i.test(api)) return hold ?? (declared && api === provider ? "responses" : null);
   if (declared && matches(request)) {
     try {
-      if (plainReplay(agent, request, options, selected, matches)) return null;
+      if (plainReplay(agent, request, options, selected, matches)) {
+        continuations.delete(session);
+        return null;
+      }
     } catch { /* Missing route or history is not permission to rewrite. */ }
   }
   if (request) request.checked = undefined;
-  return "responses";
+  return hold ?? "responses";
 }
 
 // A post-checkpoint projection is ephemeral. Unlike a first-step edit it
