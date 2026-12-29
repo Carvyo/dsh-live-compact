@@ -277,6 +277,9 @@ const button = (tree, label) => all(tree, (node) => node.type === "button" && te
 // Small hook/DOM contract double: no browser, server, React package, or timers are started.
 function clientHarness({ portal = true, width = 1000, language = "en", scope } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [], listeners = { document: new Map(), window: new Map() };
+  // Keep request deadlines and coalesced updates independent of the poll clock.
+  const timeouts = new Map();
+  let now = 0;
   let cursor = 0, dirty = false, tree, props = {}, Component, definition, timerId = 0, stopped = false, focused = false;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   const React = {
@@ -311,6 +314,7 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   const window = { ...target("window"), innerWidth: width, innerHeight: 700 };
   const context = vm.createContext({ document, window, AbortController,
     setInterval(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; }, clearInterval(id) { timers.delete(id); },
+    setTimeout(fn, ms) { timeouts.set(++timerId, { fn, at: now + ms }); return timerId; }, clearTimeout(id) { timeouts.delete(id); },
     fetch(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); },
   });
   vm.runInContext(clientSource, context);
@@ -340,6 +344,13 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   async function flush() { for (let i = 0; i < 12; i++) { await Promise.resolve(); if (dirty) render(); } }
   const emit = (kind, name, event = {}) => { for (const fn of listeners[kind].get(name) ?? []) fn(event); };
   return { render, flush, requests, timers, document, window, definition, stop,
+    timeouts, advance(ms) {
+      now += ms;
+      for (const [id, timer] of timeouts) if (timer.at <= now) {
+        timeouts.delete(id);
+        timer.fn();
+      }
+    },
     tree: () => tree, stopped: () => stopped, focused: () => focused,
     respond(index, data, status = 200) { requests[index].resolve({ ok: status >= 200 && status < 300, status, json: async () => data }); },
     tick() { for (const timer of timers.values()) timer.fn(); }, emit,
@@ -537,9 +548,9 @@ test("Chinese dock labels keep the reading inline and send the original preset i
   button(panel, "论文基准").props.onClick();
   await client.flush();
   assert.equal(JSON.parse(client.requests[1].options.body).preset, "paper-v1");
-  client.respond(1, { error: "Forbidden" }, 403);
+  client.respond(1, snapshot("session-a", { preset: "paper-v1" }));
   await client.flush();
-  assert.match(textOf(client.tree()), /仅会话所有者可更改设置/);
+  assert.equal(button(client.tree(), "论文基准").props["aria-pressed"], true);
   button(client.tree(), "暂停压缩").props.onClick();
   await client.flush();
   assert.equal(client.requests.length, 2);
@@ -929,6 +940,177 @@ test("unconfirmed first steps, previews and session changes never borrow another
   client.unmount();
 });
 
+test("failed status polls mark the last good reading until opening the panel refreshes it", async () => {
+  const client = await readyClient({ language: "zh" });
+  const trigger = () => all(client.tree(), n => n.props["aria-haspopup"] === "dialog")[0];
+  let timestamp;
+  for (let i = 1; i <= 30; i++) {
+    client.tick();
+    client.respond(i, {}, 500);
+    await client.flush();
+    assert.match(textOf(trigger()), /数据已过期.*42K.*75%/);
+    assert.match(trigger().props.title, /上次更新 .*\d/);
+    timestamp ??= trigger().props.title;
+    assert.equal(trigger().props.title, timestamp);
+  }
+  const panel = await openPanel(client);
+  assert.match(textOf(panel), /数据已过期.*上次更新/);
+  assert.equal(client.requests.length, 32);
+  button(panel, "刷新").props.onClick();
+  assert.equal(client.requests.length, 32, "do not issue a second read while one is outstanding");
+  client.respond(31, snapshot("session-a", { activeTokens: 66000 }));
+  await client.flush();
+  assert.match(textOf(trigger()), /66K/);
+  assert.doesNotMatch(textOf(client.tree()), /数据已过期|上次更新/);
+  assert.equal(client.timeouts.size, 0);
+  client.unmount();
+});
+
+test("the status warning can wrap without breaking the refresh action across lines", async () => {
+  for (const [language, label] of [["zh", "刷新"], ["en", "Refresh"]]) {
+    const client = await readyClient({ language, width: 240 });
+    await openPanel(client);
+    client.tick();
+    client.respond(1, {}, 500);
+    await client.flush();
+    const warning = all(client.tree(), node => node.props.role === "status")[0];
+    assert.equal(button(warning, label).props.className, "lc-refresh");
+    const css = all(client.tree(), node => node.type === "style").map(textOf).join("");
+    assert.match(css, /\.lc-refresh\s*\{[^}]*flex:\s*none;/);
+    assert.match(css, /\.lc-refresh\s*\{[^}]*white-space:\s*nowrap;/);
+    client.unmount();
+  }
+});
+
+test("the poll deadline covers headers and body, even when the transport ignores abort", async () => {
+  for (const headers of [false, true]) {
+    const client = await readyClient();
+    client.tick();
+    const pending = client.requests[1];
+    let late;
+    if (headers) {
+      pending.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { late = resolve; }) });
+      await client.flush();
+    }
+    client.advance(9999);
+    assert.equal(pending.options.signal.aborted, false);
+    client.advance(1);
+    await client.flush();
+    assert.equal(pending.options.signal.aborted, true);
+    assert.match(textOf(client.tree()), /Stale data.*42K/);
+    client.tick();
+    client.respond(2, snapshot("session-a", { activeTokens: 67000 }));
+    await client.flush();
+    if (headers) late(snapshot());
+    else client.respond(1, {}, 403);
+    await client.flush();
+    assert.match(textOf(client.tree()), /67K/);
+    assert.doesNotMatch(textOf(client.tree()), /Stale data/);
+    client.unmount();
+    assert.equal(client.timeouts.size, 0);
+  }
+});
+
+test("a lost mutation acknowledgement triggers a read, never a repeated write", async () => {
+  for (const fault of ["timeout", "offline", "invalid", "other-session", "server", "gateway"]) {
+    const client = await readyClient();
+    await openPanel(client);
+    await confirmFreeze(client);
+    const pending = client.requests[1];
+    if (fault === "timeout") client.advance(10000);
+    if (fault === "offline") pending.reject(Error("offline"));
+    if (fault === "invalid") pending.resolve({ ok: true, status: 200, json: async () => { throw Error("incomplete"); } });
+    if (fault === "other-session") client.respond(1, snapshot("session-b"));
+    if (fault === "server") client.respond(1, {}, 500);
+    if (fault === "gateway") client.respond(1, {}, 408);
+    await client.flush();
+    assert.equal(client.requests[2].url, API + "status?sessionId=session-a", fault);
+    assert.match(textOf(client.tree()), /Update unconfirmed.*Last updated/);
+    assert.equal(button(client.tree(), "Freeze").props.disabled, true);
+    client.respond(2, {}, 500);
+    await client.flush();
+    assert.match(textOf(client.tree()), /Update unconfirmed/);
+    button(client.tree(), "Refresh").props.onClick();
+    client.respond(3, snapshot("session-a", { frozen: true }));
+    await client.flush();
+    if (fault === "timeout") {
+      assert.equal(pending.options.signal.aborted, true);
+      client.respond(1, snapshot());
+      await client.flush();
+    }
+    assert.equal(button(client.tree(), "Unfreeze").props.disabled, false);
+    assert.doesNotMatch(textOf(client.tree()), /Update unconfirmed|Stale data/);
+    assert.equal(client.requests.filter(r => r.options.method === "POST").length, 1);
+    client.unmount();
+    assert.equal(client.timeouts.size, 0);
+  }
+});
+
+test("pending update recovery waits for visibility and stays with its own session", async () => {
+  const client = await readyClient({ language: "zh" });
+  await openPanel(client);
+  button(client.tree(), "实验功能").props.onClick();
+  client.document.hidden = true;
+  client.advance(10000);
+  await client.flush();
+  assert.match(textOf(client.tree()), /操作结果待确认/);
+  assert.equal(client.requests.length, 2);
+  client.document.hidden = false;
+  client.emit("document", "visibilitychange");
+  assert.equal(client.requests[2].url, API + "status?sessionId=session-a");
+  client.render(liveProps("session-b"));
+  assert.equal(client.requests[2].options.signal.aborted, true);
+  client.respond(3, snapshot("session-b", { activeTokens: 88000 }));
+  client.respond(2, snapshot("session-a"));
+  client.respond(1, snapshot("session-a", { preset: "experimental" }));
+  await client.flush();
+  client.advance(60000);
+  assert.equal(client.requests.length, 4);
+  assert.match(textOf(client.tree()), /88K/);
+  assert.doesNotMatch(textOf(client.tree()), /操作结果待确认|数据已过期/);
+  client.unmount();
+});
+
+test("denied actions and denied readbacks immediately drop the previous snapshot", async () => {
+  for (const code of [401, 403]) for (const readback of [false, true]) {
+    const client = await readyClient();
+    await openPanel(client);
+    await confirmFreeze(client);
+    if (readback) {
+      client.advance(10000);
+      await client.flush();
+    }
+    client.respond(readback ? 2 : 1, {}, code);
+    await client.flush();
+    assert.equal(client.tree(), null);
+    assert.equal(client.timeouts.size, 0);
+    client.unmount();
+  }
+});
+
+test("a timed out history inspection can be retried without automatically reopening the log", async () => {
+  const client = clientHarness();
+  client.render(liveProps());
+  const header = { sessionId: "session-a", cold: true, inspectStored: true };
+  client.respond(0, header);
+  await client.flush();
+  await openPanel(client);
+  client.advance(10000);
+  await client.flush();
+  assert.equal(client.requests[1].options.signal.aborted, true);
+  assert.match(textOf(client.tree()), /Temporarily unavailable/);
+  client.tick();
+  assert.equal(client.requests[2].url, API + "status?sessionId=session-a");
+  client.respond(2, header);
+  await client.flush();
+  button(client.tree(), "Refresh").props.onClick();
+  await client.flush();
+  assert.match(client.requests[3].url, /details=history$/);
+  client.unmount();
+  assert.equal(client.timeouts.size, 0);
+  assert.equal(client.requests[3].options.signal.aborted, true);
+});
+
 test("late polls cannot undo actions and polling pauses while an action is pending", async () => {
   const client = await readyClient();
   client.tick();
@@ -1115,7 +1297,7 @@ test("failed actions leave the last status visible and expose a recoverable erro
   const client = await readyClient();
   await openPanel(client);
   await confirmFreeze(client);
-  client.respond(1, { error: "Try the action again" }, 500);
+  client.respond(1, { error: "Action rejected" }, 400);
   await client.flush();
   assert.equal(all(client.tree(), (node) => node.props.role === "alert").map(textOf).join(""), "Update failed. Try again.");
   assert.ok(button(client.tree(), "Freeze"));
@@ -1311,7 +1493,7 @@ test("session disable reports failure inside advanced settings and lets the user
   const client = await readyClient({ language: "zh", width: 350 });
   await openPanel(client);
   button(client.tree(), "禁用本会话动态压缩").props.onClick();
-  client.respond(1, {}, 500);
+  client.respond(1, {}, 400);
   await client.flush();
   const details = all(client.tree(), n => n.type === "details")[0];
   assert.equal(all(client.tree(), n => n.props.role === "alert").length, 1);

@@ -89,7 +89,8 @@ window.__ModuleLoader__.load({
         freeze: "暂停压缩", unfreeze: "恢复压缩", frozen: "已暂停", cancel: "取消", confirm: "确认暂停",
         prompt: "暂停本会话的入站归档、本地小切和阶段折叠？仍可回读原文和使用原生压缩。",
         paused: "归档、小切和折叠已暂停，仍可回读原文和使用原生压缩。",
-        retry: "更新失败，请重试。", unavailable: "会话已不可用。", denied: "仅会话所有者可更改设置。",
+        retry: "更新失败，请重试。", unavailable: "会话已不可用。",
+        stale: "数据已过期", unconfirmed: "操作结果待确认", lastUpdate: "上次更新",
       };
       const en = {
         title: "Live Compact", open: "View compression statistics and controls",
@@ -150,7 +151,8 @@ window.__ModuleLoader__.load({
         freeze: "Freeze", unfreeze: "Unfreeze", frozen: "frozen", cancel: "Cancel", confirm: "Confirm freeze",
         prompt: "Pause offloads, local cuts and stage folds for this session? Recall and native compaction will remain available.",
         paused: "Offloads, cuts and folds are paused. Recall and native compaction remain available.",
-        retry: "Update failed. Try again.", unavailable: "This session is unavailable.", denied: "Only the session owner can change these settings.",
+        retry: "Update failed. Try again.", unavailable: "This session is unavailable.",
+        stale: "Stale data", unconfirmed: "Update unconfirmed", lastUpdate: "Last updated",
       };
       const locale = "liveCompactDock";
       if (ctx.locale?.register) ctx.effect(() => ctx.locale.register(locale, { zh, en }), "live-compact: dock dictionary");
@@ -280,7 +282,7 @@ window.__ModuleLoader__.load({
         .lc-dock-panel .lc-children .lc-muted { margin-top: 6px }
         .lc-dock-panel .lc-cache-sections details[open] { padding-bottom: 6px }
         .lc-dock-panel .lc-cache-sections details + details { border-top: .5px solid var(--lc-line) }
-        .lc-dock-panel .lc-refresh { padding-inline: 6px; color: var(--lc-accent) }
+        .lc-dock-panel .lc-refresh { flex: none; white-space: nowrap; padding-inline: 6px; color: var(--lc-accent) }
         .lc-dock-panel details[open] summary { margin-bottom: 6px }
         .lc-dock-panel details[open] summary svg { transform: rotate(90deg) }
         .lc-dock-panel [role=alert] { color: var(--dsw-alias-state-error-primary); margin-top: 8px }
@@ -408,6 +410,29 @@ window.__ModuleLoader__.load({
           h("div", { className: "lc-row lc-muted" }, h("span", null, t("childScope")), refresh));
       }
 
+      // Include reading the body in the deadline. Some hosts may ignore abort or
+      // not provide AbortController at all, so also settle our own wait explicitly.
+      function dockRequest(url, options) {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        let abort, timer;
+        const clear = () => {
+          if (timer != null) clearTimeout(timer);
+          timer = null;
+        };
+        const result = new Promise((resolve, reject) => {
+          abort = () => {
+            clear();
+            reject(Error("Live Compact request cancelled"));
+            controller?.abort();
+          };
+          if (typeof setTimeout === "function" && typeof clearTimeout === "function") timer = setTimeout(abort, 10000);
+          fetch(url, { ...options, ...(controller && { signal: controller.signal }) })
+            .then(async response => ({ response, status: response.ok && !controller?.signal.aborted && await response.json() }))
+            .then(resolve, reject);
+        });
+        return { abort, result: result.finally(clear) };
+      }
+
       // Detail reads are user-driven snapshots, separate from the ordinary poll.
       // Failure must never bounce the poll between the header and the full log.
       function useInspection(id, selector, revision, deny) {
@@ -416,23 +441,20 @@ window.__ModuleLoader__.load({
           setSnapshot(null);
           if (!selector) return;
           let active = true;
-          const abort = typeof AbortController === "function" ? new AbortController() : null;
+          const request = dockRequest("/api/live-compact/status?sessionId=" + encodeURIComponent(id) + "&details=" + selector, {
+            credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+          });
           const finish = value => { if (active) setSnapshot({ id, selector, revision, value }); };
           (async () => {
             try {
-              const response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id) + "&details=" + selector, {
-                credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
-                ...(abort && { signal: abort.signal }),
-              });
+              const { response, status: value } = await request.result;
               if (!active) return;
               if (response.status === 401 || response.status === 403) return deny();
-              const value = response.ok && await response.json();
-              if (!active) return;
               if (sameStatus(value, id) && value.showStatusPill === false) return deny(value);
               finish(sameStatus(value, id) ? value : {});
             } catch { finish({}); }
           })();
-          return () => { active = false; abort?.abort(); };
+          return () => { active = false; request.abort(); };
         }, [id, selector, revision, deny]);
         if (selector && snapshot?.id === id && snapshot.selector === selector && snapshot.revision === revision)
           return snapshot.value;
@@ -446,7 +468,7 @@ window.__ModuleLoader__.load({
       }
 
       function abortRequest(slot) {
-        slot.current?.controller?.abort();
+        slot.current?.abort();
         slot.current = null;
       }
 
@@ -477,6 +499,13 @@ window.__ModuleLoader__.load({
         const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
           usage?.cacheReadTokens, usage?.cacheWriteTokens, pressure?.projectedTokens].join(":");
         const [header, setData] = useState(null);
+        const lastUpdate = useRef(null);
+        const [stale, setStale] = useState(null);
+        const receive = useCallback(status => {
+          lastUpdate.current = Date.now();
+          setStale(null);
+          setData(status);
+        }, []);
         const [open, setOpen] = useState(false);
         // A completed child can release its Agent before the history snapshot arrives.
         // Keep only the disclosure choice across this gap, never its prior readings.
@@ -500,7 +529,7 @@ window.__ModuleLoader__.load({
           if (currentId.current !== id) return;
           cancelPoll();
           abortRequest(action);
-          setBusy(false);
+          setSending(false);
           setOpen(false);
           setData({ sessionId: id, showStatusPill: false, managed: status?.managed });
         }, [id, cancelPoll]);
@@ -517,7 +546,8 @@ window.__ModuleLoader__.load({
         const denied = useRef(null);
         const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
         const unmanaged = hidden && data.managed === false;
-        const [busy, setBusy] = useState(false);
+        const [sending, setSending] = useState(false);
+        const busy = sending || !!stale;
         const [error, setError] = useState("");
         const [position, setPosition] = useState(null);
         const [confirming, setConfirming] = useState(false);
@@ -553,12 +583,14 @@ window.__ModuleLoader__.load({
 
         useEffect(() => {
           denied.current = null;
+          lastUpdate.current = null;
+          setStale(null);
           setData(null);
           setOpen(false);
           setPrefixOpen(false);
           setListing(false);
           setConfirming(false);
-          setBusy(false);
+          setSending(false);
           setError("");
           setPosition(null);
           return () => {
@@ -573,36 +605,45 @@ window.__ModuleLoader__.load({
           const { hidden, unmanaged } = visibility.current;
           if (!id || (hidden && !(recoverOwnership && unmanaged)) || poll.current || action.current ||
               (typeof document !== "undefined" && document.hidden)) return;
-          const request = { id, generation: ++generation.current,
-            controller: typeof AbortController === "function" ? new AbortController() : null };
+          const request = dockRequest("/api/live-compact/status?sessionId=" + encodeURIComponent(id), {
+            credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
+          });
+          const revision = ++generation.current;
           poll.current = request;
-          const current = () => poll.current === request && generation.current === request.generation && currentId.current === id;
+          const current = () => poll.current === request && generation.current === revision && currentId.current === id;
           const missing = () => {
             // A failed probe is not evidence that this plugin owns the child again.
             if (!current() || unmanaged) return;
+            lastUpdate.current = null;
+            setStale(previous => child && previous?.unconfirmed ? previous : null);
             setData(child && denied.current !== id ? { sessionId: id, cold: true, projectionOnly: true } : null);
           };
+          const failed = () => {
+            if (!current() || unmanaged) return;
+            if (child) return missing();
+            const at = lastUpdate.current;
+            if (at != null) setStale(previous => previous ?? { at });
+          };
           try {
-            const response = await fetch("/api/live-compact/status?sessionId=" + encodeURIComponent(id), {
-              credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
-              ...(request.controller ? { signal: request.controller.signal } : {}),
-            });
+            const { response, status } = await request.result;
+            if (!current()) return;
             if (!response.ok) {
-              if (current() && [401, 403].includes(response.status)) {
+              if ([401, 403].includes(response.status)) {
                 denied.current = id;
+                lastUpdate.current = null;
+                setStale(null);
                 setData(null);
                 setOpen(false);
-              } else if (response.status === 404 || (child && response.status >= 500)) missing();
+              } else if (response.status === 404) missing();
+              else failed();
               return;
             }
-            const status = await response.json();
-            if (current() && sameStatus(status, id)) {
-              denied.current = null;
-              setData(status);
-            }
-          } catch { if (child && !request.controller?.signal.aborted) missing(); }
+            if (!sameStatus(status, id)) return failed();
+            denied.current = null;
+            receive(status);
+          } catch { failed(); }
           finally { if (poll.current === request) poll.current = null; }
-        }, [id, child]);
+        }, [id, child, receive]);
 
         useEffect(() => cancelPoll, [child, cancelPoll]);
         useEffect(() => { load(); }, [load, running, usageKey]);
@@ -689,44 +730,54 @@ window.__ModuleLoader__.load({
         }, [shown, busy]);
 
         const sendAction = useCallback(async (payload) => {
-          if (!id || action.current || restrictChild || preview) return;
+          if (!id || currentId.current !== id || action.current || restrictChild || preview || stale || readOnly.current) return;
           cancelPoll();
-          if (readOnly.current) return;
-          const request = { id, controller: typeof AbortController === "function" ? new AbortController() : null };
+          const request = dockRequest("/api/live-compact/action", {
+            method: "POST", credentials: "same-origin",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ sessionId: id, ...payload }),
+          });
           action.current = request;
           setConfirming(false);
-          setBusy(true);
+          setSending(true);
           setError("");
+          let unconfirmed = false;
           try {
-            const response = await fetch("/api/live-compact/action", {
-              method: "POST", credentials: "same-origin",
-              headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({ sessionId: id, ...payload }),
-              ...(request.controller ? { signal: request.controller.signal } : {}),
-            });
-            const status = await response.json();
+            const { response, status } = await request.result;
             if (action.current !== request || currentId.current !== id) return;
             if (response.ok && sameStatus(status, id)) {
               if (payload.action === "disable") focusAfterToggle.current = enableButton;
               if (payload.action === "enable") focusAfterToggle.current = advanced;
-              setData(status);
+              receive(status);
+            } else if (response.status === 401 || response.status === 403) {
+              deny();
+            } else if (response.ok || response.status === 408 || response.status >= 500) {
+              unconfirmed = true;
             } else {
-              const key = response.status === 401 || response.status === 403 ? "denied" :
-                response.status === 404 ? "unavailable" : "retry";
+              const key = response.status === 404 ? "unavailable" : "retry";
               setError({ key, action: payload.action });
             }
           } catch {
-            if (action.current === request && currentId.current === id && !request.controller?.signal.aborted) {
-              setError({ key: "retry", action: payload.action });
-            }
+            unconfirmed = true;
           } finally {
-            if (action.current === request) { action.current = null; setBusy(false); }
+            if (action.current === request && currentId.current === id) {
+              action.current = null;
+              setSending(false);
+              // The write can commit before status serialization fails. Never
+              // repeat it. Read back the current state before allowing more edits.
+              if (unconfirmed) {
+                setStale({ at: lastUpdate.current, unconfirmed: true });
+                load();
+              }
+            }
           }
-        }, [id, cancelPoll, restrictChild, preview]);
+        }, [id, cancelPoll, restrictChild, preview, stale, receive, deny, load]);
 
         if (!id || hidden || !sameStatus(data, id) || (data.projectionOnly && !child)) return null;
         const disabled = data.enabled === false;
         const t = props.t ?? ((key) => en[key]);
+        const warning = stale && t(stale.unconfirmed ? "unconfirmed" : "stale");
+        const warningText = stale && warning + " · " + t("lastUpdate") + " " + new Date(stale.at).toLocaleTimeString();
         const alert = error && !data.readOnly ? h("div", { role: "alert" }, t(error.key)) : null;
         const inlineError = !data.readOnly && error?.action === "disable" && !disabled && !confirming;
         const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
@@ -773,6 +824,9 @@ window.__ModuleLoader__.load({
           ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": title, className: "lc-dock-panel",
           "data-live-compact-popover": "true", "data-lc-child": childView ? "" : undefined, style: position,
         },
+        stale && h("div", { className: "lc-row", role: "status" },
+          h("span", null, warningText),
+          h("button", { type: "button", className: "lc-refresh", onClick: () => load() }, t("refreshList"))),
         childView && h("div", { className: "lc-row", style: { marginBottom: 9 } },
           h("span", { className: "lc-heading" }, title),
           h("span", { className: "lc-muted" }, t(hostOnly ? "hostUsage" : mode === "one-shot" ? "singleTask" :
@@ -867,6 +921,7 @@ window.__ModuleLoader__.load({
                   h("span", { id: panelId + "-disable-hint" }, t("disableHint"))),
                 inlineError && alert)))))) : null;
 
+        const tooltip = stale ? warningText + " · " + description : description;
         const pill = h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
           style: { display: "inline-flex", minWidth: 0, maxWidth: "100%",
             fontSize: "calc(var(--dsh-content-font-size-secondary, 13px) - 1px)",
@@ -874,9 +929,12 @@ window.__ModuleLoader__.load({
         h("style", null, styles),
         h("button", { ref: trigger, type: "button", className: "lc-dock-trigger", "data-frozen": disabled || !!data.frozen,
           "aria-haspopup": "dialog", "aria-controls": panelId, "aria-expanded": open,
-          "aria-label": title + ": " + description, title: (childView ? title : t("open")) + " · " + description,
-          onClick: () => setOpen((value) => !value) },
-          icon(layers), h("span", null, label)),
+          "aria-label": title + ": " + tooltip, title: (childView ? title : t("open")) + " · " + tooltip,
+          onClick: () => {
+            if (!open && stale) load();
+            setOpen((value) => !value);
+          } },
+          icon(layers), h("span", null, stale ? warning + " · " + label : label)),
         panelNode && typeof createPortal === "function" && typeof document !== "undefined" ? createPortal(panelNode, document.body) : panelNode);
         if (!oneShot || typeof createPortal !== "function") return pill;
         const local = seat?.closest?.("[data-conversation-session]")?.getAttribute("data-conversation-session") === id;
