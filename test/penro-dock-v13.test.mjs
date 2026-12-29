@@ -149,7 +149,9 @@ test("#190 resident sessions owned by another engine return a hidden status and 
     for (const action of ["freeze", "disable", "preset"]) {
       assert.equal((await dock.call("action", "POST", { sessionId, action, preset: "latest" })).code, 404);
     }
-    assert.equal((await dock.slash("status")).kind, "error");
+    const slash = await dock.slash("status");
+    assert.equal(slash.kind, "error");
+    assert.match(slash.text, /managed by another compaction engine.*other-compaction-engine/);
     assert.equal((await dock.slash("freeze")).kind, "error");
     assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 0 });
     const missing = await dock.call("status", "GET", undefined, { url: API + "status?sessionId=missing" });

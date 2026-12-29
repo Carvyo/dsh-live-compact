@@ -468,3 +468,24 @@ test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE v
   assert.throws(() => ensureShadowDir(badDir, f.access), (err) => err.code === "ESHADOWACCESS");
   assert.equal(shadowAccessFused(), true);
 });
+
+for (const vanish of [2, 3]) test("#204 missing raw before Windows ACL lookup " + vanish + " leaves access enabled", t => {
+  const { dir, actions, access } = fixture(t);
+  ensureShadowDir(dir, access);
+  const file = join(dir, rawName("recalled"));
+  writeFileSync(file, "raw");
+  const stat = fs.lstatSync;
+  let probes = 0;
+  const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+    if (target === file && ++probes === vanish) unlinkSync(file);
+    return stat(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = readRawToolResult({ dir, toolCallId: "recalled", access });
+    assert.equal(result.reason, "missing-file");
+    assert.ok(probes > vanish);
+    assert.equal(shadowAccessFused(), false);
+    assert.equal(actions.length, 1);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});

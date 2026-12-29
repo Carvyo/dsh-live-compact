@@ -57,7 +57,7 @@ import {
   saveShadowTransaction,
   shadowDirectory,
   shadowFileBody,
-  shadowFileIdentity,
+  shadowFileIdentity, shadowFileStamp,
   shadowMaxBytes,
   sessionDir,
   shadowAccessFused,
@@ -84,6 +84,10 @@ function observeDecisionWrite(engine, root, result) {
   if (result === true) {
     if (blockedDecisionLogs.get(owner) === root) blockedDecisionLogs.delete(owner);
     return true;
+  }
+  if (result?.reason === "log-write-failed" && result.stage) {
+    try { engine.ctx.logger?.warn?.("Live Compact: decision-write-blocked " + result.stage + " " + result.code); } catch {}
+    return false;
   }
   if (result?.reason !== "decision-capacity") return false;
   if (blockedDecisionLogs.get(owner) === root) return false;
@@ -496,20 +500,29 @@ function lowGainBatch(batch, guard) {
 }
 
 const cacheObservations = new WeakMap();
-function observedCache(session, events) {
-  const seen = cacheObservations.get(session) ?? 0;
-  if (seen === true) return true;
-  for (let i = seen <= events.length ? seen : 0; i < events.length; i++) {
-    const event = events[i];
+function observedCache(session, events, route) {
+  let history = cacheObservations.get(session);
+  if (!history || (events && history.next > events.length)) {
+    history = { next: 0, routes: new Set() };
+    cacheObservations.set(session, history);
+  }
+  const endpoint = r => r?.baseURL || r?.baseUrl || r?.endpoint || "";
+  const key = (r, url) => contentHash(JSON.stringify([r.provider, r.model, url]));
+  // Consume the append-only log once. A later route must never re-attribute
+  // old usage to itself, even when its endpoint has no public URL.
+  for (; events && history.next < events.length; history.next++) {
+    const event = events[history.next];
+    if (event?.type === "request/header") history.route = event.data?.header?.config;
     if (event?.type !== "assistant/message" || event.data?.interrupted) continue;
     const usage = event.data?.usage;
-    if ([usage?.cacheReadTokens, usage?.cacheWriteTokens].some(n => Number.isSafeInteger(n) && n > 0)) {
-      cacheObservations.set(session, true);
-      return true;
-    }
+    if (![usage?.cacheReadTokens, usage?.cacheWriteTokens].some(n => Number.isSafeInteger(n) && n > 0)) continue;
+    const source = event.data?.message?.source ?? event.data;
+    const origin = modelRoute(source) ?? modelRoute(history.route) ?? route;
+    const url = endpoint(source) || (sameRoute(history.route, origin) && endpoint(history.route)) ||
+      (sameRoute(origin, route) ? endpoint(route) : "");
+    history.routes.add(key(origin, url));
   }
-  cacheObservations.set(session, events.length);
-  return false;
+  return history.routes.has(key(route, endpoint(route)));
 }
 
 // Mirror only the host's numeric pressure inputs. Do not log headers, policy
@@ -1436,7 +1449,7 @@ function eventRole(session, seq) {
   return "other";
 }
 
-// progress-rules 0.2.1's pre-step contract plus the host's explicit bookkeeping kinds.
+// Only the exact progress-rules and Windows Computer Use contracts plus host bookkeeping.
 // Session source metadata does not authenticate producer identity. Unknown/extra metadata
 // stays a boundary; neither body text nor the raw role is used as a substitute. A real
 // user event that is not the complete contract is therefore a hard boundary for the
@@ -1448,19 +1461,18 @@ function classifyUserEvent(session, seq) {
   const source = data?.source;
   const content = data?.content;
   const isUserMessage = event?.type === "user/message";
-  const progressNotice = isUserMessage && !isCheckpoint(session, seq)
-    && source?.kind === "progress-rules" && source.form === "notice";
-  const pluginNotice = progressNotice
+  const progressNotice = source?.kind === "progress-rules" && source.form === "notice"
+    && source.summary === "过程纪律：要求正文通报" && exactKeys(source, ["kind", "form", "summary"]);
+  const workingAnchor = source?.kind === "plugin:windows-computer-use" && source.form === "working-anchor"
+    && exactKeys(source, ["kind", "form"]);
+  const pluginNotice = isUserMessage && !isCheckpoint(session, seq) && (progressNotice || workingAnchor)
     && data?.role === "user"
     && typeof data.id === "string" && data.id.length > 0
     && !Object.hasOwn(event, "source")
-    && Object.keys(data).every((key) => ["id", "role", "content", "source"].includes(key))
-    && source?.kind === "progress-rules" && source.form === "notice"
-    && source.summary === "过程纪律：要求正文通报"
-    && Object.keys(source).length === 3
+    && exactKeys(data, ["id", "role", "content", "source"])
     && Array.isArray(content) && content.length === 1
     && content[0]?.type === "text" && typeof content[0].text === "string"
-    && Object.keys(content[0]).length === 2;
+    && exactKeys(content[0], ["type", "text"]);
   const hostInjectedNotice = isUserMessage && !pluginNotice && isHostInjectedSource(source);
   const genuineUserBoundary = isUserMessage && !pluginNotice && !hostInjectedNotice;
   return {
@@ -2510,10 +2522,11 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
 
 // In Thunder the same selected nodes can produce either an attached prefix
 // or a compact request. Snapshot only the inputs to that decision.
-function thunderKey(state) {
-  if (process.env.SPINE_THUNDER !== "1") return;
+function thunderKey(state, mode) {
+  const active = process.env.SPINE_THUNDER === "1";
+  if (!active) return [false, "normal"];
   const small = process.env.SPINE_THUNDER_MODEL === "27b";
-  return [small, small ? state.lastPrefixTokens : null, contentHash(state.lastPrefix || "")];
+  return [true, mode, small, small ? state.lastPrefixTokens : null, contentHash(state.lastPrefix || "")];
 }
 
 class DeferredPressureRange extends Error {}
@@ -2521,16 +2534,16 @@ class DeferredPressureRange extends Error {}
 // Basic selects immutable surface nodes. Appending to the retained tail
 // changes session.seq but not the selected prefix or its projections.
 // Keep only a digest, never the header, tool definitions or endpoint.
-function pressureRangeKey(engine, agent, route, window, start, end, thunder) {
+function pressureRangeKey(engine, agent, route, window, start, end, thunder, mainBudget) {
   const { session } = agent;
   const generation = session.surface.contentGeneration;
   if (!Number.isSafeInteger(generation) || !route || !Number.isSafeInteger(window) || window <= 0) return;
   try {
     const header = session.requestHeader();
-    if (!modelRoute(header?.config)) return;
+    if (!modelRoute(header?.config) || !mainBudget?.every(Number.isSafeInteger) || mainBudget[0] <= 0) return;
     return contentHash(JSON.stringify([
       start, end, generation, thunder, header.config, header.tools, session.toolHistory?.(),
-      session.requestContext?.()?.contextWindow, engine.pressureBudget,
+      session.requestContext?.()?.contextWindow, mainBudget,
       route.provider, route.model, route.baseURL, window,
       route.maxTokens ?? engine.config.maxTokens, route.minSummaryTokens ?? engine.config.minSummaryTokens,
       engine.config.headroomTokens,
@@ -2632,7 +2645,7 @@ function assertCompactionOwner(engine, agent, session) {
 // Basic publishes compaction/summary synchronously, after its last stability
 // check. A listener can rebind the preset before Basic appends the checkpoint.
 // Keep the real Session identity for projections, observers and generation counts.
-function guardOfficialCommit(engine, agent, session) {
+function guardOfficialCommit(engine, agent, session, receipt) {
   const descriptor = Object.getOwnPropertyDescriptor(session, "append");
   const append = session.append;
   let id;
@@ -2649,6 +2662,8 @@ function guardOfficialCommit(engine, agent, session) {
     if (id !== undefined && type === "user/message" && data.source?.kind === "compact-checkpoint" &&
         data.source.compactionId === id && options[0]?.surfaceOp?.op === "replace") {
       assertCompactionOwner(engine, agent, session);
+      receipt.id = id;
+      receipt.seq = session.seq;
     }
     // Leave the close event and any later transaction to the host.
     if (type === "compaction/end" && data.compactionId === id) release();
@@ -3282,11 +3297,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         protection: this.shadowProtection(state, session),
       });
       if (!pair?.fileId || !pair.metaId) return;
+      const matches = (path, id, size, mtimeNs) => {
+        const stamp = shadowFileStamp(path);
+        return stamp?.identity === id && stamp.size === size && stamp.mtimeNs === mtimeNs;
+      };
       return {
         current: () => !this.disposed && agent.session === session && session.id === sessionKey &&
           this.sessionState.get(sessionKey) === state && liveAgentOf(state) === agent &&
           shadowDirectory() === shadow && shadowMaxBytes() === cap && !shadowAccessFused() &&
-          shadowFileIdentity(pair.file) === pair.fileId && shadowFileIdentity(pair.meta) === pair.metaId,
+          matches(pair.file, pair.fileId, pair.size, pair.mtimeNs) &&
+          matches(pair.meta, pair.metaId, pair.metaSize, pair.metaMtimeNs),
         // Stage a write without dispatching it. Only the adopting hook may commit.
         record: (details) => {
           const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
@@ -4404,7 +4424,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // Cache billing and the local emergency boundary are independent.
           // Reuse the captured log so resumed sessions keep observed cache evidence.
           const local = resolved.engine === "local";
-          const proxy = local && resolved.source === "address" && observedCache(agent.session, ev);
+          const proxy = local && resolved.source === "address" && observedCache(agent.session, ev, this.providerRoute(agent));
           const cacheEconomicsActive = !local || proxy;
           const urgentLocal = local && last >= URGENT_TOKENS && last > settings.keepRoundTokens;
           const drain = local ? urgentLocal || (proxy && projected) : projected || last >= URGENT_TOKENS;
@@ -5189,8 +5209,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
         if (deterministic) appendCutCheckpoint(session, checkpointMessage, replacement);
         else withPendingNativeCompaction(session, () => {
-          session.append("user/message", checkpointMessage, replacement);
-          recordNativeCompaction(state, session);
+          const checkpoint = session.append("user/message", checkpointMessage, replacement);
+          recordNativeCompaction(state, session, checkpoint.seq, compactionId);
         });
         replaced = true;
         if (options.reservation) options.reservation.committed = true;
@@ -5352,7 +5372,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   // Detached host sessions need not emit session/event. A failed flush can
-  // still leave the replacement visible, so check the generation in finally.
+  // still leave a committed checkpoint, so verify its receipt in finally.
   async commitOfficialRegion(start, end, agent, signal, options) {
     // On 0.4 the region wrapper re-enters compactRange with host options.
     // Count only that inner write, even for direct region callers.
@@ -5367,17 +5387,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const { session } = agent;
     return withPendingNativeCompaction(session, async () => {
       assertCompactionOwner(this, agent, session);
-      const generation = session.surface.replaceGeneration;
-      const release = guardOfficialCommit(this, agent, session);
+      const receipt = {};
+      const release = guardOfficialCommit(this, agent, session, receipt);
       try {
         return await commit();
       } finally {
         release();
-        if (session.surface.replaceGeneration > generation) {
-          const state = this.sessionState.get(session.id);
-          recordNativeCompaction(state, session);
+        const state = this.sessionState.get(session.id);
+        if (receipt.seq < session.seq && session.eventAt(receipt.seq)?.data?.source?.kind === "compact-checkpoint" &&
+            recordNativeCompaction(state, session, receipt.seq, receipt.id))
           state?.penro?.onNativeCompacted?.(session);
-        }
       }
     });
   }
@@ -5398,8 +5417,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     context.retained = nodes[nodes.indexOf(end) + 1];
     if (!context.legacy && loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
     const { state, retry } = context;
+    // An adjusted receiver already carries the exact price. Otherwise read
+    // the live conversation budget only once a range actually needs work.
+    context.mainBudget = this.pressureBudget;
+    const main = session.requestHeader()?.config;
+    if (state && !context.mainBudget && modelRoute(main)) {
+      try {
+        const info = await this.ctx.llm.resolveModelInfo(main.provider, main.model, signal);
+        context.mainBudget = [info?.context?.contextWindow, main.maxTokens ?? info?.defaultMaxTokens ?? 0];
+      } catch { /* Unknown capacity disables the hold. */ }
+      signal.throwIfAborted();
+      assertCompactionOwner(this, agent, session);
+    }
+    // For the same immutable range and generation, the dispatched mode
+    // remains valid only while all of its prefix inputs still match.
     if (retry && state.noShrink === retry.hold && Date.now() < retry.hold.until &&
-        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end, thunderKey(state))) {
+        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end,
+          thunderKey(state, retry.hold.mode), context.mainBudget)) {
       context.deferred = true;
       throw new DeferredPressureRange();
     }
@@ -5416,7 +5450,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (state && context.usableKey && noShrink(error) && !this.officialSummaryFailures.has(error) &&
           !signal.aborted && !state.retired && ownsCompaction(this, agent, session)) {
         const until = Date.now() + PRESSURE_SUMMARY_RETRY_MS;
-        state.noShrink = { key: context.usableKey, until };
+        state.noShrink = { key: context.usableKey, mode: context.thunder[1], until };
         try {
           this.recordDecision(state, { phase: "official-compaction", trigger: "pressure", result: "deferred",
             reason: "pressure-no-shrink", retryNotBefore: new Date(until).toISOString() });
@@ -5761,7 +5795,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const baseURL = resolveProviderBaseURL({
       provider,
       model,
-      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || context.baseURL || "",
+      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || header.baseUrl || header.endpoint ||
+        context.baseURL || context.baseUrl || context.endpoint || "",
       listed,
       layers: this.providerLayers(),
       directory: this.configurableProviders(provider),
@@ -5816,7 +5851,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const route = this.providerRoute(agent);
     const resolved = resolveEngine({ ...route, engineMode });
     if (resolved.source !== "unknown") return resolved;
-    const cacheObserved = events ? observedCache(agent.session, events) : cacheObservations.get(agent.session) === true;
+    const cacheObserved = observedCache(agent.session, events, route);
     return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;
   }
 
@@ -7475,7 +7510,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         assertCompactionOwner(this, agent, session);
         if (pressure) {
           pressure.summaryWindow = windowLimit;
-          pressure.thunder = thunder ? thunderKey(state) : undefined;
+          if (!thunder) pressure.thunder = [false, "normal"];
         }
       }
       if (!thunder) {
@@ -7506,6 +7541,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           modelKind: process.env.SPINE_THUNDER_MODEL === "27b" ? "27b" : "flash",
           prefixTokens: state.lastPrefixTokens || 0,
         });
+        if (pressure) pressure.thunder = thunderKey(state, mode);
         if (mode === "attach") {
           officialResult = await this.summarizeOfficial(input, agent, signal, session);
         } else {
@@ -7545,6 +7581,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             };
           }
         }
+      } else if (Array.isArray(officialResult?.summary) && officialResult.summary.length) {
+        officialResult = { ...officialResult, summary: [...officialResult.summary, { type: "text",
+          text: "[Live Compact: No verified backup. Never invent or redefine missing codes, definitions, schemas or mappings. Inspect the original or ask the user/parent agent.]" }] };
       }
       return officialResult;
     } finally {
@@ -7680,7 +7719,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const profile = await this.summaryProfile();
     assertOwner();
     const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow,
-      pressure.start, pressure.end, pressure.thunder);
+      pressure.start, pressure.end, pressure.thunder, pressure.mainBudget);
     try {
       // Guard both stream entry points even when Basic owns the capacity check.
       // The instruction hook runs first, then pricing and the final owner check.

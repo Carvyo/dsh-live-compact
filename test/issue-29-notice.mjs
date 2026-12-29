@@ -243,7 +243,32 @@ for (const engineKind of ["local", "cloud"]) {
   }
 }
 
+const anchor = { kind: "plugin:windows-computer-use", form: "working-anchor" };
+const anchorText = "[Working Anchor] current desktop";
+const content = [{ type: "text", text: anchorText }];
+for (const engineKind of ["local", "cloud"]) {
+  for (const noticeKinds of [[anchor], [anchor, anchor, source, anchor]]) {
+    test(`#239 ${engineKind}: L2 selects across ${noticeKinds.length} verified injections`, async t => {
+      const x = setup(t, { engineKind, noticeKinds, notice: { content } });
+      await x.engine.finishTurn(x.agent);
+      assert.deepEqual(x.f.summaries()[0]?.data.shadowedSeqs, x.target, x.h.warnings.join("\n"));
+      assert.ok(summaryText(x.f).includes(anchorText));
+      assertUnchanged(x);
+    });
+  }
+}
+
 const negatives = [
+  ["typed anchor", { source: { kind: "user" }, content }],
+  ["legacy checkpoint", { source: anchor, content: [{ type: "text", text: "Spine extract.\ncheckpoint" }] }],
+  ["anchor text only", { source: undefined, content }],
+  ["another plugin", { source: { ...anchor, kind: "plugin:unknown" }, content }],
+  ["mixed source", { source: { ...anchor, plugin: "user" }, content }],
+  ["wrong form", { source: { ...anchor, form: "notice" }, content }],
+  ["extra data", { source: anchor, content, command: true }],
+  ["empty id", { source: anchor, id: "", content }],
+  ["mixed blocks", { source: anchor, content: [...content, ...content] }],
+  ["extra block data", { source: anchor, content: [{ ...content[0], user: true }] }],
   ["missing source", { source: undefined }],
   ["null source", { source: null }],
   ["missing kind", { source: { form: source.form, summary: source.summary } }],
@@ -399,4 +424,14 @@ test("real notice cuts fail closed on backup I/O, raw damage, or non-shrinking f
       if (failure === "raw") assert.equal(fs.readdirSync(sessionDir(x.h.root, x.f.session.id)).some((name) => name.startsWith("cut-")), false);
     });
   }
+});
+
+test("#239 verified anchors allow selection before the latest status, user commands block it", () => {
+  const user = { type: "user", tokens: 30, isGenuineUserBoundary: true };
+  const tool = { type: "tool", tokens: 4000 };
+  const notice = { ...user, isGenuineUserBoundary: false, pluginNotice: true };
+  const diagnostics = {}, options = { engine: "local", maxEnd: 1, diagnostics };
+  assert.equal(selectCutIndexes([user, tool, user], options), null);
+  assert.equal(diagnostics.subReason, "before-last-user");
+  assert.equal(selectCutIndexes([user, tool, notice, notice], options)?.start, 1);
 });

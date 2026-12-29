@@ -142,3 +142,20 @@ test("#162 rewrite ratio bound does not veto when residual tail can amortize the
   assert.equal(skip, undefined);
   assert.equal(committed, true);
 });
+
+test("#162 cache evidence is confined to the observed route and endpoint", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const a = { provider: "private-a", model: "a", baseURL: "custom+ipc://a" };
+  let route = a;
+  x.engine.providerRoute = () => route;
+  const events = [{ type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: a } } }];
+  assert.equal(x.engine.engineFor(x.agent, events).source, "observed-cache");
+  for (const change of [{ provider: "private-b" }, { model: "b" }, { baseURL: "custom+ipc://b" }]) {
+    route = { ...a, ...change };
+    assert.equal(x.engine.engineFor(x.agent).engine, "local");
+    assert.equal(x.engine.engineFor(x.agent, events).engine, "local");
+  }
+  route = a;
+  assert.equal(x.engine.engineFor(x.agent).source, "observed-cache");
+});

@@ -146,7 +146,7 @@ try {
   enter("deferred metrics setup");
   const { setup } = await import("../helpers/hybrid.mjs");
   const { archiveIngress } = await import("../../penro-vault.js");
-  const { shadowFileIdentity } = await import("../../shadow.js");
+  const { shadowFileStamp } = await import("../../shadow.js");
   const { pendingIngressMetrics } = await import("../../penro-ingress.js");
   const ingress = (x, callId) => x.tools.ctx.waterfall("tools/post-execute", {
     agent: x.agent, callId, name: "bash", arguments: { command: "pwd" }, signal: x.signal,
@@ -156,8 +156,10 @@ try {
     const { id, payload } = worker.posts[index];
     assert.equal(payload.operation, "ingress");
     const pair = archiveIngress(x.session, payload, () => payload.protection);
+    const file = shadowFileStamp(pair.file), meta = shadowFileStamp(pair.meta);
     worker.emit("message", { id, ok: true, result: {
-      ...pair, fileId: shadowFileIdentity(pair.file), metaId: shadowFileIdentity(pair.meta),
+      ...pair, fileId: file.identity, size: file.size, mtimeNs: file.mtimeNs,
+      metaId: meta.identity, metaSize: meta.size, metaMtimeNs: meta.mtimeNs,
     } });
   }
   let dispose;

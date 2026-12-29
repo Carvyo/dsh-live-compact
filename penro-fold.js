@@ -247,30 +247,18 @@ function markBridge(controller, session) {
 // Detect a mirrored reverse-MCP tool call on the active route segment (since the
 // latest request/context boundary) so resumed sessions skip the first L3 notice
 // without tainting unrelated routes after a model switch.
-function hasActiveMirroredBridgeCall(session, groups, options) {
-  if (typeof session?.eventAt !== "function" || !Number.isInteger(session.seq)) {
-    const lastTool = groups.findLast((g) => g.tool);
-    return !!lastTool && calls(lastTool.messages[0]).some(
-      (call) => typeof call?.id === "string" && MIRRORED_BRIDGE_CALL_ID_RE.test(call.id),
-    );
-  }
+function hasActiveMirroredBridgeCall(session, route) {
+  if (typeof session?.eventAt !== "function" || !Number.isInteger(session.seq) ||
+      !route.provider || !route.model) return false;
   let sawMirrored = false;
   for (let seq = session.seq - 1; seq >= 0; seq--) {
     let event;
     try {
       event = session.eventAt(seq);
-    } catch {
-      continue;
-    }
-    if (!event) continue;
-    if (event.type === "request/context") {
-      if (!sawMirrored) return false;
-      const evProvider = event.data?.provider;
-      const evModel = event.data?.model;
-      if (options?.provider && evProvider && evProvider !== options.provider) return false;
-      if (options?.model && evModel && evModel !== options.model) return false;
-      return true;
-    }
+    } catch { return false; }
+    if (!event) return false;
+    if (event.type === "request/context")
+      return sawMirrored && event.data?.provider === route.provider && event.data?.model === route.model;
     if (sawMirrored) continue;
     if (event.type === "tool/call") {
       const id = event.data?.callId;
@@ -285,7 +273,7 @@ function hasActiveMirroredBridgeCall(session, groups, options) {
       }
     }
   }
-  return sawMirrored;
+  return false;
 }
 
 // A parallel sibling may already have returned. Its result belongs to the
@@ -852,7 +840,7 @@ export class PenroSessionController {
     const measurement = this.measure(session, this);
     const groups = groupsOf(this, session, measurement);
     this.advanceClock(session, groups);
-    if (hasActiveMirroredBridgeCall(session, groups, options)) {
+    if (hasActiveMirroredBridgeCall(session, this)) {
       markBridge(this, session);
       return;
     }

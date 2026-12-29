@@ -401,7 +401,8 @@ export function readRawToolResult({
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
           }
           ensureShadowDir(dir, access);
-          tightenShadow(file, "file", access);
+          if (tightenShadow(file, "file", { ...access, rawParentId: expectedDirIdentity }) === false)
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
           if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
             tightenShadow(`${file}.meta.json`, "file", {
               ...access,
@@ -455,8 +456,9 @@ export function readRawToolResult({
     }
   }
   if (tighten) {
-    let preInfo;
+    let preInfo, rawParentId;
     try {
+      if ((access.platform ?? process.platform) === "win32") rawParentId = directoryIdentity(dir);
       preInfo = lstatSync(file, { bigint: true });
     } catch (error) {
       if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
@@ -473,7 +475,8 @@ export function readRawToolResult({
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
     }
     ensureShadowDir(dir, access);
-    tightenShadow(file, "file", access);
+    if (tightenShadow(file, "file", { ...access, rawParentId }) === false)
+      return { ok: false, reason: "missing-file", toolCallId, retryable: true };
     if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
       tightenShadow(`${file}.meta.json`, "file", {
         ...access,

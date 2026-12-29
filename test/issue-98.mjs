@@ -766,7 +766,7 @@ test("mounted121: real loader upgrades a cached 1.1.23-shaped preset-ptc provide
   const tool = (tools.getRegistration ?? tools.registered).call(tools, "live_compact_context", p.agent);
   assert.ok(tool);
   const args = { action: "find", queries: ["test request"] };
-  await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /No active Live Compact session/);
+  await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /other-compaction-engine/);
   await settle102();
   p.clean();
   const engine = p.group.ctx.get("compaction");

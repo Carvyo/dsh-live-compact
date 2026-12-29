@@ -525,15 +525,16 @@ test("recovered capacity: reclaim only a verified dead sibling while keeping the
   assert.equal(rotation(f).estimated, undefined);
 });
 
-test("recovered capacity: late owner revival, unverified owners, pending files and replaced bodies are never reclaimed", t => {
-  for (const kind of ["revived", "replaced", "unknown", "linked", "pending", "current"]) {
+test("recovered capacity: protect unverified, live and replaced files while reclaiming known orphans", t => {
+  for (const kind of ["revived", "replaced", "unknown", "linked", "pending", "legacy-orphan", "current"]) {
     const f = fixture(t);
     configure(t, f, false);
     const { pid, fence } = deadFence(t, f);
     const file = plant(f, "old/cut-1-11111111.txt", 950), owner = join(f.dir, "old", "owner");
     writeFileSync(owner, String(pid));
     if (kind === "linked") fs.linkSync(file, join(f.base, "other"));
-    if (kind === "pending") writeFileSync(file + ".pending", "1");
+    if (kind === "pending") writeFileSync(file + ".pending", "{");
+    if (kind === "legacy-orphan") writeFileSync(file + ".pending", "1");
     let probes = 0;
     const alive = id => {
       if (id !== pid) return true;
@@ -547,6 +548,12 @@ test("recovered capacity: late owner revival, unverified owners, pending files a
       return false;
     };
     const result = rotation(f, 100, { sessionKey: kind === "current" ? "old" : "mine", alive });
+    if (kind === "legacy-orphan") {
+      assert.ok(result.ok);
+      assert.ok(!existsSync(file) && !existsSync(file + ".pending"));
+      assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+      continue;
+    }
     assert.equal(result.ok, false, kind);
     assert.deepEqual(f.calls.unlink, [], kind);
     assert.ok(existsSync(file));

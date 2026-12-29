@@ -143,3 +143,17 @@ test("mirrored agytc tool calls suppress the first L3 notice on resumed sessions
   x.append("request/context", { provider: "native", model: "native-model", contextWindow: 3000 });
   assert.ok(x.notice({ ...route, provider: "native", model: "native-model" }).messages.length);
 });
+
+for (const origin of [null, route, { provider: route.provider }]) {
+  test("#211 unverified or different segment cannot disable the effective route " + JSON.stringify(origin), async t => {
+    const x = await setup(t);
+    Object.assign(x.agent.options, route);
+    x.begin();
+    if (origin) x.append("request/context", origin);
+    for (let i = 0; i < 4; i++) x.round("agytc-previous-" + i, "reference evidence\n".repeat(1000));
+    x.end();
+    Object.assign(x.agent.options, { provider: "native", model: "native-model" });
+    x.begin("continue");
+    assert.ok(x.notice({ provider: undefined, model: undefined, contextWindow: 3000 }).messages.length);
+  });
+}

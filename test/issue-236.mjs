@@ -46,6 +46,57 @@ function fixture(t) {
   return { root, lock, recovered, plant, read, append, admit };
 }
 
+test("#236 recovery protects only the matching uncertain or live pending file", t => {
+  const { plant, admit } = fixture(t);
+  const pending = plant("dead", dead, 128);
+  writeFileSync(pending + ".pending", "{");
+  const orphan = plant("dead", dead, cap, "cut-2-abcdef12.txt");
+  writeFileSync(orphan + ".pending", JSON.stringify({ v: 1, state: "orphan" }));
+  const unrelated = plant("dead", dead, cap, "cut-3-abcdef12.txt");
+  assert.ok(admit().ok);
+  for (const path of [pending, pending + ".pending"]) assert.ok(existsSync(path));
+  for (const path of [orphan, orphan + ".pending", unrelated]) assert.ok(!existsSync(path));
+});
+
+test("#236 recovery scans a retired directory a bounded number of times", t => {
+  const { root, plant, admit } = fixture(t);
+  for (let i = 0; i < 96; i++) plant("many", dead, 128, "cut-" + i + "-abcdef12.txt");
+  const read = fs.readdirSync;
+  let scans = 0;
+  const mock = t.mock.method(fs, "readdirSync", (dir, ...rest) => {
+    if (dir === join(root, "many")) scans++;
+    return read(dir, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(result.ok && result.deleted > 60);
+    assert.ok(scans > 0 && scans < 10, String(scans));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const busy of [false, true]) test("#236 append EIO records only a bounded diagnostic, lock busy " + busy, t => {
+  const { root, append, read } = fixture(t);
+  assert.ok(append());
+  if (busy) writeFileSync(join(root, "spine-stats.lock"), String(process.pid));
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (path, ...rest) => {
+    if (path === join(root, DECISIONS_NAME)) throw Object.assign(Error("private disk path"), { code: "EIO" });
+    return open(path, ...rest);
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 3; i++) assert.equal(appendDecision(root, { body: "private record" }), false);
+    const entries = busy ? warn.mock.calls.map(c => c.arguments) : read(MAINTENANCE_NAME);
+    assert.equal(entries.length, 1);
+    const text = JSON.stringify(entries);
+    assert.match(text, /decision-append/);
+    assert.match(text, /EIO/);
+    assert.doesNotMatch(text, /private|spine-236-/);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("#236 recovered fence reclaims only retired siblings and the decisions ledger resumes", t => {
   const { root, lock, recovered, plant, read, append, admit } = fixture(t);
   const retired = plant("retired", dead, cap);

@@ -653,3 +653,18 @@ test("v1.3 failed PTC archive reads remain pending until one successful read", a
     assert.equal(outcomes, failed ? 0 : 1, id);
   }
 });
+
+test("#229 optional hit cannot shorten the normal 8000-column page or split a surrogate", async t => {
+  const { readArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  x.begin();
+  const target = "ingress:columns";
+  archive(x.engine, x.agent, target, "🚀abc" + "x".repeat(18000) + "needle");
+  const estimate = text => text.length * 3900 / 8170;
+  const plain = readArchive(x.session, { target }, estimate);
+  const found = readArchive(x.session, { target, query: "needle" }, estimate);
+  assert.equal(plain.nextColumn, 8000);
+  assert.equal(found.nextColumn, plain.nextColumn);
+  assert.deepEqual(found.lines, plain.lines);
+  assert.throws(() => readArchive(x.session, { target, column: 1 }, estimate), /unavailable/);
+});

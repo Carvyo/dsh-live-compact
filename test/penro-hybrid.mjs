@@ -109,6 +109,12 @@ test("hybrid: unacknowledged or stale ingress never publishes or charges savings
     return receipt;
   });
   const cases = [
+    ["truncate", () => {
+      const dir = sessionDir(root, x.session.id);
+      const name = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+      assert.ok(name);
+      fs.truncateSync(join(dir, name), 0);
+    }],
     ["abort", () => abort.abort()],
     ["freeze", () => { state.frozen = true; }],
     ["disable", () => { engine.liveConfig = { ingressOffload: false }; }],
@@ -1108,13 +1114,14 @@ test("numeric evidence: total protection is bounded, newest first, and ordinary 
   assert.ok(!keep.has(old.seq));
 });
 
-test("numeric evidence: reading a legacy folded preview needs no object name", async t => {
+for (const suffix of ["", "\nexit_code=0", "\n[Command finished with exit code 0]"])
+test("numeric evidence: reading a legacy folded preview needs no object name " + suffix.trim(), async t => {
   const x = await setup(t, { localCut: false });
   x.begin("collect");
   const { archive } = await import("../penro-vault.js");
   const { createHash } = await import("node:crypto");
   const preview = "JSON array (1501)\nFirst: {}\nLast: {}\n[shadow:ingress:old]\n[Live Compact ingress preview: historical]";
-  archive(x.engine, x.agent, "ingress:old", repeated, { resultFrom: x.session.seq,
+  archive(x.engine, x.agent, "ingress:old", repeated + suffix, { resultFrom: x.session.seq,
     previewSha256: createHash("sha256").update(preview).digest("hex") });
   x.round("old", preview);
   x.round("job", "healthy\n".repeat(8000));
@@ -1919,7 +1926,8 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overl
   outer.finish();
 });
 
-test("L3 follows the agent loop ESM instance when the profile installs its own LLM peer", async t => {
+for (const dual of [false, true]) test("L3 follows the agent loop ESM instance with " +
+  (dual ? "both logical and physical peers" : "only the physical peer"), async t => {
   const root = fs.mkdtempSync(join(tmpdir(), "lc-request-brand-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const loop = join(root, "host", "agent-loop");
@@ -1937,7 +1945,8 @@ test("L3 follows the agent loop ESM instance when the profile installs its own L
   ].join("\n"));
   fs.writeFileSync(join(peer, "wrong.cjs"), 'throw Error("the loop uses the import condition");');
   fs.writeFileSync(join(loop, "main.js"), 'export * from "@deepseek-ai/dsh-llm";');
-  // A workspace link can see the LLM peer only from its physical parent.
+  const logical = join(root, "node_modules", "@deepseek-ai", "dsh-llm");
+  if (dual) fs.cpSync(peer, logical, { recursive: true });
   const linked = join(root, "linked-loop");
   fs.symlinkSync(loop, linked, process.platform === "win32" ? "junction" : "dir");
   const manifestPath = join(linked, "package.json");
@@ -1979,6 +1988,14 @@ test("L3 follows the agent loop ESM instance when the profile installs its own L
   const delivered = x.llm.stream(request);
   assert.match(delivered.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
   assert.ok(host.isAgentLoopRequest(delivered), "the host must recognize the replacement too");
+  if (dual) {
+    const other = await import(pathToFileURL(join(logical, "brand.js")).href);
+    assert.ok(!other.isAgentLoopRequest(delivered));
+    const alternate = x.llm.stream(other.markAgentLoopRequest(Object.freeze({ ...options })));
+    assert.match(alternate.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
+    assert.ok(other.isAgentLoopRequest(alternate));
+    assert.ok(!host.isAgentLoopRequest(alternate));
+  }
   assert.equal(request.messages.length, 0);
   assert.equal(x.session.seq, seq, "the notice itself is transient");
   assert.equal(x.llm.stream({ ...request }).messages.length, 0, "no identity by shape");
@@ -4412,3 +4429,95 @@ for (const penroPreset of ["paper-v1", "latest"]) {
     assert.equal(replay.ingressSavedTokens, saved);
   });
 }
+
+test("#226 JSON errors keep exact numbers without a success receipt or numeric promotion", async t => {
+  const x = await setup(t);
+  x.begin();
+  const raw = '{"x":"' + "a".repeat(465) + '","y":9007199254740993,"tail":"' + "b".repeat(110000) + '"}';
+  const view = rowText(await ingress(x, "failed-json", raw, "shell", { result: { isError: true } }));
+  assert.match(view, /"y":9007199254740993,/);
+  assert.doesNotMatch(view, /exit code: 0|Complete JSON rows|Table delta|Current rows/);
+});
+
+test("#233 a quoted complete preview cannot consume the real call's protection", async t => {
+  const { retainedTables } = await import("../penro-tables.js");
+  const x = await setup(t);
+  x.begin();
+  const preview = rowText(await ingress(x, "real", repeated));
+  assert.match(preview, /Complete JSON rows/);
+  const real = x.round("real", preview);
+  x.round("echo", preview);
+  x.round("echo2", preview.slice(preview.indexOf("Complete JSON rows")));
+  const measurement = x.meter.measure(x.session);
+  const pair = measurement.nodes.findIndex(n => n.seq === real.seq);
+  const room = measurement.nodes[pair].tokens + measurement.nodes[pair - 1].tokens;
+  assert.deepEqual([...retainedTables(x.session, measurement, room * 8)], [real.seq]);
+});
+
+test("#234 changed input edges invalidate deltas, reordered inputs and JSON whitespace do not", async t => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const a = { id: "depA", revision: 1, callId: "a" }, b = { id: "depB", revision: 1, callId: "b" };
+  for (const [prior, current, valid] of [[[], [a], false], [[a], [], false], [[a], [b], false], [[a,b], [b,a], true]]) {
+    const x = await setup(t);
+    x.begin();
+    x.notice({ contextWindow: 32000 });
+    for (const { callId, id } of [a, b]) await revisionResult(x, callId, "[0]", tableV(1, { id }));
+    const old = " \t" + encodeRows(revisionRows("-0")) + "\n";
+    const raw = "\n" + encodeRows(revisionRows("2.50")) + "\r\n";
+    assert.equal(applyDelta(old, tableDelta(old, raw)), raw);
+    await revisionResult(x, "prev", old, tableV(1, { dependsOn: prior }));
+    const { view } = await revisionResult(x, "next", raw, tableV(2, {
+      base: { callId: "prev", revision: 1 }, dependsOn: current,
+    }));
+    assert.equal(view.includes("Table delta"), valid, view.slice(0, 200));
+    assert.equal(view.includes("dependency changed"), !valid);
+  }
+});
+
+for (const status of ["exit_code=0", "[Command finished with exit code 0]"])
+test("#230 #235 incomplete revisions include the unique outlier with " + status, async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const make = n => {
+    const rows = revisionRows("0");
+    rows[501] = '{"v":-0,"unique":9007199254740993}';
+    rows[30] = rows[0].replace('"row-0"', '"row-30"').replace('"n":0', '"n":' + n);
+    return encodeRows(rows) + "\n" + status;
+  };
+  await revisionResult(x, "prev", make(1), undefined, "shell");
+  const { view } = await revisionResult(x, "current", make(2), undefined, "shell");
+  assert.match(view, /Current rows vs previous observation/);
+  assert.match(view, /Different keys \[501\] \(line 1, column \d+\).*9007199254740993/);
+  assert.match(view, /incomplete numeric data/);
+});
+
+test("#232 merged folds follow visible [17, 15] and reject duplicate or discontinuous sources", async () => {
+  const { evidenceBindings } = await import("../penro-evidence.js");
+  const events = Array.from({ length: 20 }, (_, seq) => ({ seq, type: "step/end" }));
+  const session = { surface: { nodes: [19] }, eventAt: seq => events[seq] };
+  const fold = (seq, seqs) => {
+    const start = seqs[0], end = seqs.at(-1), id = "id-" + seq;
+    events[seq - 1] = { seq: seq - 1, type: "compaction/prune",
+      data: { shadowedSeqs: seqs, shadowedRange: { start, end } } };
+    events[seq] = { seq, type: "user/message", sourceEventSeqs: [seq - 1, ...seqs],
+      surfaceOp: { op: "replace", startSeq: start, endSeq: end },
+      data: { source: { kind: "spine-fold", foldId: id, compactionId: id } } };
+  };
+  for (const seq of [2, 5]) events[seq] = { seq, type: "assistant/message", surfaceOp: "append" };
+  const preview = "[shadow:ingress:original]\n[Live Compact ingress preview: original]";
+  for (const seq of [3, 6]) events[seq] = { seq, type: "tool/result", surfaceOp: "append",
+    data: { message: { toolCallId: seq === 3 ? "original" : "log", content: [block(preview)] } } };
+  fold(15, [5, 6]);
+  fold(17, [2, 3]);
+  fold(19, [17, 15]);
+  const bindings = () => evidenceBindings(session, "fold:id-19");
+  assert.deepEqual(bindings()?.map(p => p.target), ["ingress:original"]);
+  events[4].surfaceOp = "append";
+  assert.equal(bindings(), undefined);
+  delete events[4].surfaceOp;
+  fold(19, [17, 17]);
+  assert.equal(bindings(), undefined);
+  fold(19, [15, 17]);
+  assert.equal(bindings(), undefined);
+});

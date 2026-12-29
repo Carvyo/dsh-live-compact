@@ -304,6 +304,13 @@ test("only completed, successful PTC searches qualify for the pressure exception
     dispatch(id, name, settled, error);
     assert.equal((await x.ingress(id, "run_code")).content, undefined);
   }
+  for (const id of ["duplicate", "reused", "mismatch"]) {
+    dispatch(id, "grep", id === "reused");
+    if (id === "mismatch") x.append("tool/ptc-dispatch", { rootCallId: id, parentCallId: id,
+      subCallId: id + ":ptc:1", name: "glob", isError: false, content: [] });
+    else dispatch(id, "grep", true);
+    assert.equal((await x.ingress(id, "run_code")).content, undefined);
+  }
   dispatch(x.id, "grep", true);
   assert.ok((await x.ingress(x.id, "run_code")).content);
 });

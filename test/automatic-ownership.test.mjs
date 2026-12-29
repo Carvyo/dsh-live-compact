@@ -1043,3 +1043,31 @@ test("#237 no-shrink hold follows effective limits on the same dedicated summary
   }
   assert.deepEqual(x.calls, [8192, 1024, 1024]);
 });
+
+test("#237 normal pressure hold cannot suppress a new Thunder dispatch", async t => {
+  const prior = process.env.SPINE_THUNDER;
+  t.after(() => { if (prior === undefined) delete process.env.SPINE_THUNDER; else process.env.SPINE_THUNDER = prior; });
+  delete process.env.SPINE_THUNDER;
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  process.env.SPINE_THUNDER = "1";
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 2);
+});
+
+for (const change of ["window", "reserve"]) test("#237 dedicated summary retries after live main " + change, async t => {
+  const x = await unchangedPrefix(t, { summarizationProvider: "separate", summarizationModel: "summary" });
+  const { provider, model } = x.route;
+  x.append("request/header", { header: { config: { provider, model } }, reason: "change" });
+  const main = { context: { contextWindow: 146000 }, defaultMaxTokens: 32000 };
+  x.llm.resolveModelInfo = async p => p === provider ? main : { context: { contextWindow: 262000 } };
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  if (change === "window") main.context.contextWindow = 145000;
+  else main.defaultMaxTokens = 33000;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 2);
+});

@@ -1885,7 +1885,20 @@ function accessEntry(path, kind) {
   if (kind === "dir" ? !info.isDirectory() : !info.isFile() || info.nlink !== 1n) {
     throw new Error("spine: unsupported shadow permission target");
   }
-  return { absolute, canonical, identity: accessIdentity(info), mode: info.mode };
+  return { absolute, canonical, identity: accessIdentity(info), mode: info.mode,
+    size: Number(info.size), mtimeNs: info.mtimeNs };
+}
+
+// Only raw recall may tolerate disappearance before starting the ACL tool.
+function beforeAcl(path, kind, rawParentId) {
+  try { return accessEntry(path, kind); }
+  catch (error) {
+    const parent = dirname(path);
+    if (kind === "file" && rawParentId && error?.code === "ENOENT" &&
+        directoryIdentity(parent) === rawParentId && pathDefinitelyAbsent(path, { strict: true }) &&
+        directoryIdentity(parent) === rawParentId) return null;
+    throw error;
+  }
 }
 
 function sameAccessEntry(left, right) {
@@ -2010,7 +2023,7 @@ export function dirSupportsHardlinks(dir) {
   return probeHardlinkSupport(dir) === "supported";
 }
 
-export function inspectLinklessMarkers(dir, file, alive = processAlive, terminatedOwner = "") {
+export function inspectLinklessMarkers(dir, file, alive = processAlive, terminatedOwner = "", index) {
   drainRecoveryChannel();
   const base = basename(file);
   const wxiPrefix = `${base}.wxi-`;
@@ -2018,7 +2031,7 @@ export function inspectLinklessMarkers(dir, file, alive = processAlive, terminat
   const legacyName = `${base}.wx`;
   let names;
   try {
-    names = readdirSync(dir);
+    names = index ? index(dir).markers.get(base) ?? [] : readdirSync(dir);
   } catch {
     return { state: "live", deadMarkers: [] };
   }
@@ -2441,9 +2454,9 @@ export function registerShadowParticipant(dir, pid = process.pid) {
   if (!shadowFileIdentity(path)) throw coordinationError(new Error("invalid shadow participant"));
 }
 
-function participantLive(dir, alive) {
+function participantLive(dir, alive, index) {
   try {
-    for (const name of readdirSync(dir)) {
+    for (const name of index ? index(dir).participants : readdirSync(dir)) {
       if (!name.startsWith(PARTICIPANT)) continue;
       const suffix = name.slice(PARTICIPANT.length);
       const pid = Number(suffix);
@@ -2490,9 +2503,9 @@ export function claimSharedSessionOwner(dir, access = {}, root = shadowRootForDi
   writeShadowOwner(dir, access, root);
 }
 
-function sessionDirLive(dir, alive = processAlive) {
+function sessionDirLive(dir, alive = processAlive, index) {
   const owner = ownerPid(dir);
-  if (participantLive(dir, alive)) return true;
+  if (participantLive(dir, alive, index)) return true;
   if (owner === null) return true;
   if (!(owner > 0)) return false;
   try {
@@ -2851,7 +2864,7 @@ export function recordSessionRawPin(dir, rawFileName, root = shadowRootForDir(di
   });
 }
 
-function readPendingCutSidecar(backupPath, alive = processAlive, recoveredOwner = "") {
+function readPendingCutSidecar(backupPath, alive = processAlive, recoveredOwner = "", retired = false) {
   const pending = `${backupPath}.pending`;
   let fd;
   try {
@@ -2883,7 +2896,7 @@ function readPendingCutSidecar(backupPath, alive = processAlive, recoveredOwner 
         return "orphan";
       }
       if (parsed.pid === process.pid) {
-        if (isLiveInProcessPendingBackup(backupPath)) return "inflight";
+        if (retired || isLiveInProcessPendingBackup(backupPath)) return "inflight";
         // If written by another live thread/isolate in this process on a
         // separate bus whose registration table we cannot inspect, fail closed.
         if (typeof parsed.bus === "string" && parsed.bus && parsed.bus !== shadowRawPinBusId()) {
@@ -3312,26 +3325,32 @@ const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
 // Independent of shadow capacity and the decisions ledger. Bound both the
 // on-disk log and the in-process throttle, and never log the decision payload.
-function decisionBlocked(root, reason, incomingBytes, cap) {
+function decisionBlocked(root, reason, incomingBytes, cap, failure) {
   const now = Date.now(), last = decisionBlockedAt.get(root);
   if (last !== undefined && now >= last && now - last < 60000) return;
-  if (appendMaintenanceStatus(root, {
-    event: "decision-write-blocked", phase: "decision-log", result: "blocked", reason,
+  const recorded = appendMaintenanceStatus(root, {
+    ...failure, event: "decision-write-blocked", phase: "decision-log", result: "blocked", reason,
     used: null, incomingBytes, cap, sharedOverlap: rotationScope ? !rotationScope.guard.owned : null,
     oversize: incomingBytes > cap,
-  })) {
+  });
+  if (recorded || failure) {
     if (decisionBlockedAt.size >= 256) decisionBlockedAt.delete(decisionBlockedAt.keys().next().value);
     decisionBlockedAt.set(root, now);
   }
+  if (!recorded && failure) return { reason, ...failure };
 }
 
 export function appendDecision(dir, record, options) {
-  return appendDecisionResult(dir, record, options) === true;
+  const result = appendDecisionResult(dir, record, options);
+  if (result?.stage) {
+    try { console.warn("Live Compact: decision-write-blocked", result.stage, result.code); } catch {}
+  }
+  return result === true;
 }
 
 // Decisions are telemetry: never scan or evict a backup to record an observation.
 export function appendDecisionResult(dir, record = {}, { logCap = DECISION_LOG_MAX_BYTES } = {}) {
-  let incomingBytes, root;
+  let incomingBytes, root, failure;
   try {
     if (!Number.isSafeInteger(logCap) || logCap <= 0 || logCap > DECISION_LOG_MAX_BYTES) return false;
     root = realDirectory(dir);
@@ -3347,15 +3366,23 @@ export function appendDecisionResult(dir, record = {}, { logCap = DECISION_LOG_M
         // and rollover both require a verified 0700 directory.
         if (process.platform !== "win32") tightenShadow(root, "dir");
         verifyRotationScope();
-        appendBoundedLog(join(root, DECISIONS_NAME), body, logCap, true);
+        try {
+          appendBoundedLog(join(root, DECISIONS_NAME), body, logCap, true);
+        } catch (error) {
+          // withCutStatsLock may absorb the exception. Retain only system
+          // codes, never paths, the record, or provider exception text.
+          const code = error?.cause?.code ?? error?.code;
+          failure = { stage: "decision-append",
+            code: /^(EIO|ENOSPC|EDQUOT|EACCES|EPERM|ENOENT|EBUSY|EINTR|EMFILE|ENFILE|EROFS|EEXIST|ESHADOWACCESS)$/.test(code) ? code : "UNKNOWN" };
+          throw error;
+        }
         return true;
       };
       // Only linkless fallback without a recovery claim needs a second mutex.
       return rotationScope.guard.owned || rotationScope.reclaimClaim ? write() : withCutStatsLock(root, write);
     });
     if (ok !== true) {
-      decisionBlocked(root, "log-busy", incomingBytes, logCap);
-      return false;
+      return decisionBlocked(root, failure ? "log-write-failed" : "log-busy", incomingBytes, logCap, failure) ?? false;
     }
     if (decisionBlockedAt.delete(root)) {
       appendMaintenanceStatus(root, { event: "decision-write-resumed", phase: "decision-log", result: "resumed" });
@@ -3363,7 +3390,8 @@ export function appendDecisionResult(dir, record = {}, { logCap = DECISION_LOG_M
     return true;
   } catch (error) {
     if (root && incomingBytes && !shadowAccessFused()) {
-      decisionBlocked(root, error?.code === "ESHADOWBUSY" ? "rotation-busy" : "log-write-failed", incomingBytes, logCap);
+      return decisionBlocked(root, error?.code === "ESHADOWBUSY" ? "rotation-busy" : "log-write-failed",
+        incomingBytes, logCap, failure) ?? false;
     }
     return false;
   }
@@ -4033,6 +4061,7 @@ export function defaultShadowAccessRunner({
   execFile = execFileSync,
   env = process.env,
   allowSharedFileDisplacement = false,
+  rawParentId,
 } = {}) {
   if (platform !== "win32") {
     const plan = shadowAccessPlan(platform);
@@ -4124,7 +4153,8 @@ export function defaultShadowAccessRunner({
 
   try {
     shadowAccessPlan("win32", sid, kind);
-    const before = accessEntry(path, kind);
+    const before = beforeAcl(path, kind, rawParentId);
+    if (!before) return false;
     // Also guard direct runner callers, including legacy files through aliases.
     lockedDirectory(kind === "dir" ? before : accessEntry(dirname(path), "dir"));
     // Node can create recovery markers beyond MAX_PATH even when the native
@@ -4214,6 +4244,7 @@ export function tightenShadow(path, kind = "dir", access = {}) {
     execFile: access.execFile,
     env: access.env,
     allowSharedFileDisplacement: access.allowSharedFileDisplacement === true,
+    rawParentId: access.rawParentId,
   }));
 
   try {
@@ -4221,13 +4252,16 @@ export function tightenShadow(path, kind = "dir", access = {}) {
       if (kind === "dir" && shadowDirLocked(path)) return;
       if (kind === "file") {
         const parentLocked = shadowDirLocked(dirname(path));
-        const current = accessEntry(path, kind);
+        const current = beforeAcl(path, kind, access.rawParentId);
+        if (!current) return false;
         // A cached parent alone says nothing about an old file's explicit ACEs.
         const previous = lockedFiles.get(current.canonical);
         if (previous && sameAccessEntry(previous, current) && parentLocked) return;
       }
     }
-    if (runner({ path, kind, platform, env: access.env, execFile: access.execFile }) !== true) {
+    const secured = runner({ path, kind, platform, env: access.env, execFile: access.execFile });
+    if (windows && access.rawParentId && secured === false) return false;
+    if (secured !== true) {
       throw new Error("permission runner did not confirm success");
     }
   } catch (cause) {
@@ -4267,6 +4301,13 @@ function openedShadowEntry(file, fd) {
     throw new Error("spine: shadow created file identity changed");
   }
   return { entry, mode: opened.mode };
+}
+
+export function shadowFileStamp(file) {
+  try {
+    const { identity, size, mtimeNs } = accessEntry(file, "file");
+    if (identity && Number.isSafeInteger(size) && typeof mtimeNs === "bigint") return { identity, size, mtimeNs };
+  } catch { /* A lost or unverifiable receipt cannot authorize publication. */ }
 }
 
 export function shadowFileIdentity(file, fd) {
@@ -5068,10 +5109,42 @@ function archiveCandidates(files, candidates) {
   return { ordered, follows };
 }
 
+// Cache only directory names for this rotation. Owner, participant PIDs,
+// marker contents and file identities are still checked at deletion time.
+function rotationIndex() {
+  const dirs = new Map();
+  function index(dir) {
+    const stat = lstatSync(dir, { bigint: true });
+    const id = accessIdentity(stat);
+    if (!id || !stat.isDirectory()) throw Error("invalid rotation directory");
+    const prior = dirs.get(dir);
+    if (prior?.id === id && prior.ctime === stat.ctimeNs) return prior;
+    const entry = { id, ctime: stat.ctimeNs, participants: [], markers: new Map() };
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(PARTICIPANT)) entry.participants.push(name);
+      const base = /^(raw-.*?\.txt)\.(?:wxi?-|wx$)/.exec(name)?.[1];
+      if (!base) continue;
+      if (!entry.markers.has(base)) entry.markers.set(base, []);
+      entry.markers.get(base).push(name);
+    }
+    dirs.set(dir, entry);
+    return entry;
+  }
+  index.removed = dir => {
+    const entry = dirs.get(dir);
+    if (!entry) return;
+    try {
+      const stat = lstatSync(dir, { bigint: true });
+      if (accessIdentity(stat) === entry.id) entry.ctime = stat.ctimeNs;
+    } catch { dirs.delete(dir); }
+  };
+  return index;
+}
+
 // A recovered holder is a fence, not evidence about the sessions below it.
 // Require an actual dead owner (never a missing one), a stable directory and
-// single-link file, and no pending marker, even one that looks orphaned.
-function retiredSibling(file, current, alive) {
+// single-link file and no live or unverifiable pending writer for this file.
+function retiredSibling(file, current, alive, index, recoveredOwner) {
   if (file.live || file.name === DECISIONS_NAME || !rotationScope.reclaimClaim ||
       !rotationScope.identity || file.sessionKey.toLowerCase() === current.toLowerCase()) return;
   const dir = dirname(file.path);
@@ -5084,10 +5157,12 @@ function retiredSibling(file, current, alive) {
     const pid = ownerPid(dir);
     if (!pid || pid > 0x7fffffff || pid === process.pid || alive(pid) !== false ||
         (alive !== processAlive && processAlive(pid))) return;
+    const pending = readPendingCutSidecar(file.path, alive, recoveredOwner, true);
+    if (pending !== "absent" && pending !== "orphan") return;
     const body = lstatSync(file.path, { bigint: true });
     if (!body.isFile() || body.nlink !== 1n || !accessIdentity(body) || body.size !== BigInt(file.size) ||
-        !pathDefinitelyAbsent(file.path + ".pending") || isLiveInProcessPendingBackup(file.path) ||
-        ownerPid(dir) !== pid || shadowFileIdentity(owner) !== ownerId || participantLive(dir, alive)) return;
+        isLiveInProcessPendingBackup(file.path) ||
+        ownerPid(dir) !== pid || shadowFileIdentity(owner) !== ownerId || participantLive(dir, alive, index)) return;
     return [accessIdentity(folder), ownerId, pid, accessIdentity(body), body.ctimeNs].join("/");
   } catch { return; }
 }
@@ -5161,6 +5236,7 @@ function rotateShadowLocked({
   const mine = [];
   const liveSiblings = new Map();
   const retired = new Map();
+  const index = rotationIndex();
   const checkRawPins = Number.isSafeInteger(protectCurrentRawAfterSeq);
   const checkPinRing = Number.isSafeInteger(protectCurrentRawPinRing);
   const pinState = checkRawPins ? readRawPins(sessionPath) : null;
@@ -5178,7 +5254,7 @@ function rotateShadowLocked({
     if (sharedOverlap && !file.legacy) {
       if (!currentDir || dirname(file.path) === currentDir) return;
       // Only pressure, never an oversize exception, justifies this path.
-      const proof = !oversize && !pendingDirs.has(dirname(file.path)) && retiredSibling(file, current, alive);
+      const proof = !oversize && retiredSibling(file, current, alive, index, recoveredOwner);
       if (!proof || (retired.has(file) && retired.get(file) !== proof)) return;
       retired.set(file, proof);
     }
@@ -5207,12 +5283,12 @@ function rotateShadowLocked({
       }
     } else if (!file.legacy && !sharedOverlap) {
       const dir = dirname(file.path);
-      if (!liveSiblings.has(dir)) liveSiblings.set(dir, sessionDirLive(dir, alive));
-      if (liveSiblings.get(dir) || sessionDirLive(dir, alive)) return;
+      if (!liveSiblings.has(dir)) liveSiblings.set(dir, sessionDirLive(dir, alive, index));
+      if (liveSiblings.get(dir) || sessionDirLive(dir, alive, index)) return;
     }
     if (!file.name.startsWith("raw-")) return {};
     const rawFileIdentity = shadowFileIdentity(file.path);
-    const rawMarkers = inspectLinklessMarkers(dirname(file.path), file.path, alive);
+    const rawMarkers = inspectLinklessMarkers(dirname(file.path), file.path, alive, "", index);
     if (rawMarkers.state === "live" || (retired.has(file) && rawMarkers.state !== "none")) return;
     if (!rawFileIdentity && rawMarkers.deadMarkers.some(m => m.expectedInode !== null) &&
         !pathDefinitelyAbsent(file.path)) return;
@@ -5317,7 +5393,7 @@ function rotateShadowLocked({
     }
     try {
       if (retired.has(file)) {
-        if (retiredSibling(file, current, alive) !== retired.get(file)) continue;
+        if (retiredSibling(file, current, alive, index, recoveredOwner) !== retired.get(file)) continue;
         verifyRotationScope();
         rotationScope.reclaiming = true;
       }
@@ -5363,13 +5439,14 @@ function rotateShadowLocked({
       // 安全方向——下次 tightenShadow 会重新收紧（fail-closed），不会绕过锁。
       releaseLockedFile(`${file.path}.meta.json`);
       releaseLockedFile(`${file.path}.wx`);
-    } else if (!sharedOverlap && PENDING_BACKUP_NAME_RE.test(file.name) &&
-               readPendingCutSidecar(file.path, alive, recoveredOwner) === "orphan") {
+    } else if ((!sharedOverlap || retired.has(file)) && PENDING_BACKUP_NAME_RE.test(file.name) &&
+               readPendingCutSidecar(file.path, alive, recoveredOwner, retired.has(file)) === "orphan") {
       try {
         if (unlink === unlinkSync) unlinkPendingSidecarLocked(file.path);
         else unlink(`${file.path}.pending`);
       } catch {}
     }
+    if (unlink === unlinkSync) index.removed(dirname(file.path));
   }
   const fits = used + incomingBytes <= cap;
   const ok = !failed && (oversize || fits);
