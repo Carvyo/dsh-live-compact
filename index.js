@@ -1151,11 +1151,11 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
-  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
-    prefixReceipt, onMainThreadReclaim };
+  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false, onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
+    task.prefixReceipt = prefixReceipt;
     // Only the head may claim capacity, even if a later, smaller body fits.
     // Reserve the FIFO position now, but let the host synchronously capture
     // the accepted tool result before metrics start rotating the same root.
