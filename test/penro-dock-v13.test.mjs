@@ -277,6 +277,9 @@ const button = (tree, label) => all(tree, (node) => node.type === "button" && te
 // Small hook/DOM contract double: no browser, server, React package, or timers are started.
 function clientHarness({ portal = true, width = 1000, language = "en", scope } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [], listeners = { document: new Map(), window: new Map() };
+  // Keep request deadlines and coalesced updates independent of the poll clock.
+  const timeouts = new Map();
+  let now = 0;
   let cursor = 0, dirty = false, tree, props = {}, Component, definition, timerId = 0, stopped = false, focused = false;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   const React = {
@@ -311,6 +314,7 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   const window = { ...target("window"), innerWidth: width, innerHeight: 700 };
   const context = vm.createContext({ document, window, AbortController,
     setInterval(fn, ms) { timers.set(++timerId, { fn, ms }); return timerId; }, clearInterval(id) { timers.delete(id); },
+    setTimeout(fn, ms) { timeouts.set(++timerId, { fn, at: now + ms }); return timerId; }, clearTimeout(id) { timeouts.delete(id); },
     fetch(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); },
   });
   vm.runInContext(clientSource, context);
@@ -340,6 +344,13 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   async function flush() { for (let i = 0; i < 12; i++) { await Promise.resolve(); if (dirty) render(); } }
   const emit = (kind, name, event = {}) => { for (const fn of listeners[kind].get(name) ?? []) fn(event); };
   return { render, flush, requests, timers, document, window, definition, stop,
+    timeouts, advance(ms) {
+      now += ms;
+      for (const [id, timer] of timeouts) if (timer.at <= now) {
+        timeouts.delete(id);
+        timer.fn();
+      }
+    },
     tree: () => tree, stopped: () => stopped, focused: () => focused,
     respond(index, data, status = 200) { requests[index].resolve({ ok: status >= 200 && status < 300, status, json: async () => data }); },
     tick() { for (const timer of timers.values()) timer.fn(); }, emit,
@@ -402,6 +413,144 @@ test("unknown or unserved dock slots always give the host effect a safe disposer
     });
     assert.equal(typeof stop, "function");
     assert.doesNotThrow(() => { cleanup(); stop(); });
+  }
+});
+
+const projection = (client, value, running = true) => client.render({ ...liveProps("session-a", running),
+  useProjection: name => name === "contextPressure" ? { projectedTokens: value } : undefined });
+
+test("100 projection changes keep a leading and final read even when every response is immediate", async () => {
+  const client = await readyClient();
+  for (let i = 1; i <= 100; i++) {
+    projection(client, 42000 + i);
+    await client.flush();
+    if (i === 1) {
+      assert.equal(client.requests.length, 2);
+      client.respond(1, snapshot());
+      await client.flush();
+    }
+  }
+  client.advance(499);
+  assert.equal(client.requests.length, 2);
+  client.advance(1);
+  assert.equal(client.requests.length, 3);
+  client.respond(2, snapshot("session-a", { activeTokens: 42100 }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /42.1K/);
+  client.advance(1000);
+  assert.equal(client.requests.length, 3);
+  assert.equal(client.timeouts.size, 0);
+  client.unmount();
+});
+
+test("streaming changes are bounded without delaying refresh until the stream stops", async () => {
+  const client = await readyClient();
+  let answered = 1;
+  for (let i = 0; i < 100; i++) {
+    projection(client, 42000 + i * 100);
+    if (client.requests.length > answered) {
+      client.respond(answered++, snapshot("session-a", { activeTokens: 42000 + i * 100 }));
+      await client.flush();
+    }
+    client.advance(20);
+  }
+  // Initial, first change and once every 500 ms for a 2 s burst.
+  assert.equal(client.requests.length, 6);
+  client.respond(5, snapshot("session-a", { activeTokens: 51900 }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /51.9K/);
+  client.unmount();
+  assert.equal(client.timeouts.size, 0);
+});
+
+test("a final projection during a pending read or write gets exactly one follow-up", async () => {
+  for (const write of [false, true]) {
+    const client = await readyClient();
+    if (write) {
+      await openPanel(client);
+      await confirmFreeze(client);
+    } else client.tick();
+    for (let i = 1; i <= 100; i++) projection(client, 42000 + i);
+    client.advance(500);
+    assert.equal(client.requests.length, 2);
+    client.respond(1, snapshot("session-a", { frozen: write }));
+    await client.flush();
+    client.advance(500);
+    assert.equal(client.requests[2].url, API + "status?sessionId=session-a");
+    client.respond(2, snapshot("session-a", { activeTokens: 70000, frozen: write }));
+    await client.flush();
+    client.advance(500);
+    assert.equal(client.requests.length, 3);
+    assert.match(textOf(client.tree()), /70K/);
+    assert.equal(client.requests.filter(r => r.options.method === "POST").length, Number(write));
+    client.unmount();
+  }
+});
+
+test("a poll, visibility recovery or run transition can satisfy the pending projection", async () => {
+  for (const source of ["poll", "visible", "stopped"]) {
+    const client = await readyClient();
+    projection(client, 44000);
+    client.respond(1, snapshot());
+    await client.flush();
+    projection(client, 45000);
+    if (source === "poll") client.tick();
+    if (source === "stopped") projection(client, 45000, false);
+    if (source === "visible") {
+      client.document.hidden = true;
+      client.advance(500);
+      assert.equal(client.requests.length, 2);
+      client.document.hidden = false;
+      client.emit("document", "visibilitychange");
+    }
+    assert.equal(client.requests.length, 3, source);
+    client.respond(2, snapshot("session-a", { activeTokens: 45000 }));
+    await client.flush();
+    client.advance(500);
+    assert.equal(client.requests.length, 3, source);
+    assert.match(textOf(client.tree()), /45K/);
+    client.unmount();
+  }
+});
+
+test("returning to a tab with a pending poll keeps the last projected change", async () => {
+  const client = await readyClient();
+  client.tick();
+  projection(client, 44000);
+  client.document.hidden = true;
+  client.advance(500);
+  projection(client, 45000);
+  client.document.hidden = false;
+  client.emit("document", "visibilitychange");
+  assert.equal(client.requests.length, 2);
+  client.respond(1, snapshot());
+  await client.flush();
+  client.advance(500);
+  assert.equal(client.requests.length, 3);
+  client.respond(2, snapshot("session-a", { activeTokens: 45000 }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /45K/);
+  client.unmount();
+});
+
+test("queued projection changes cannot outlive a session, visibility veto or unmount", async () => {
+  for (const exit of ["switch", "hidden", "unmanaged", "unmount"]) {
+    const client = await readyClient();
+    projection(client, 44000);
+    projection(client, 45000);
+    if (exit === "switch") client.render(liveProps("session-b"));
+    else if (exit === "unmount") client.unmount();
+    else client.respond(1, { sessionId: "session-a", showStatusPill: false, managed: exit !== "unmanaged" });
+    await client.flush();
+    if (exit === "switch") {
+      client.respond(2, snapshot("session-b", { activeTokens: 9000 }));
+      await client.flush();
+      assert.match(textOf(client.tree()), /9K/);
+    }
+    client.advance(1000);
+    assert.equal(client.requests.length, exit === "switch" ? 3 : 2, exit);
+    assert.equal(client.timeouts.size, 0, exit);
+    if (exit !== "unmount") client.unmount();
   }
 });
 

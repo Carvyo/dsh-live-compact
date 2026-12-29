@@ -450,6 +450,53 @@ window.__ModuleLoader__.load({
         slot.current = null;
       }
 
+      // Projections can change on each streaming chunk. Keep the leading read
+      // responsive and a single trailing read, including changes during a POST.
+      function useProjectionRefresh(load, running, usageKey, hidden, poll, action) {
+        const queue = useRef({});
+        useEffect(() => () => {
+          if (queue.current.timer != null) clearTimeout(queue.current.timer);
+          queue.current = {};
+        }, [load]);
+        useEffect(() => {
+          const batch = queue.current;
+          const immediate = batch.running !== running;
+          const changed = batch.key !== usageKey;
+          batch.running = running;
+          batch.key = usageKey;
+          if (immediate || hidden) {
+            if (batch.timer != null) clearTimeout(batch.timer);
+            batch.timer = null;
+            batch.dirty = false;
+          }
+          if (hidden || (!immediate && !changed)) return;
+          batch.dirty = true;
+          if (batch.timer != null) return;
+          batch.flush = () => {
+            batch.timer = null;
+            if (batch !== queue.current || !batch.dirty || (typeof document !== "undefined" && document.hidden)) return;
+            if (!poll.current && !action.current) {
+              batch.dirty = false;
+              load();
+              if (immediate) return;
+            }
+            if (typeof setTimeout === "function" && typeof clearTimeout === "function") batch.timer = setTimeout(batch.flush, 500);
+          };
+          batch.flush();
+        }, [load, running, usageKey, hidden, poll, action]);
+        return useCallback(() => {
+          const batch = queue.current;
+          if (poll.current || action.current) {
+            // The tab may just have become visible with an older request still pending.
+            if (batch.dirty && batch.timer == null) batch.flush();
+            return;
+          }
+          // A poll started after the final change already covers the trailing read.
+          batch.dirty = false;
+          load(true);
+        }, [load, poll, action]);
+      }
+
       function LiveCompactPill(props) {
         const running = typeof props?.useSession === "function" ? Boolean(props.useSession((s) => s?.running)) : false;
         const address = typeof props?.useSession === "function" ? props.useSession((s) => s?.subagent?.address) : null;
@@ -605,19 +652,18 @@ window.__ModuleLoader__.load({
         }, [id, child]);
 
         useEffect(() => cancelPoll, [child, cancelPoll]);
-        useEffect(() => { load(); }, [load, running, usageKey]);
+        const refreshStatus = useProjectionRefresh(load, running, usageKey, !id || hidden, poll, action);
         useEffect(() => {
           if (!id || (hidden && !unmanaged)) return;
           // Ownership can return without a new session ID; probe at the idle rate.
-          const refresh = () => load(true);
-          const timer = setInterval(refresh, unmanaged ? 8000 : restoring ? 500 : running ? 2000 : 8000);
-          const visible = () => { if (!document.hidden) refresh(); };
+          const timer = setInterval(refreshStatus, unmanaged ? 8000 : restoring ? 500 : running ? 2000 : 8000);
+          const visible = () => { if (!document.hidden) refreshStatus(); };
           if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
           return () => {
             clearInterval(timer);
             if (typeof document !== "undefined") document.removeEventListener("visibilitychange", visible);
           };
-        }, [id, running, load, restoring, hidden, unmanaged]);
+        }, [id, running, refreshStatus, restoring, hidden, unmanaged]);
 
         const updatePosition = useCallback(() => {
           if (!trigger.current || typeof window === "undefined") return;
