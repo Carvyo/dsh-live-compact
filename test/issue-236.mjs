@@ -42,11 +42,12 @@ function fixture(t) {
   }
   const read = name => readFileSync(join(root, name), "utf8").trim().split("\n").map(JSON.parse);
   const append = options => appendDecision(root, { sid: "mine", phase: "step" }, options);
-  return { root, lock, recovered, plant, read, append };
+  const admit = (options = {}) => rotateShadow({ dir: root, sessionKey: "mine", cap, incomingBytes: 128, ...options });
+  return { root, lock, recovered, plant, read, append, admit };
 }
 
 test("#236 recovered fence reclaims only retired siblings and the decisions ledger resumes", t => {
-  const { root, lock, recovered, plant, read, append } = fixture(t);
+  const { root, lock, recovered, plant, read, append, admit } = fixture(t);
   const retired = plant("retired", dead, cap);
   const keep = [plant("mine", dead, 128), plant("live", process.pid, 128),
     plant("missing", null, 128), plant("unknown", "invalid", 128), plant("pinned", dead, 128)];
@@ -56,7 +57,9 @@ test("#236 recovered fence reclaims only retired siblings and the decisions ledg
     writeFileSync(file + ".pending", marker);
     keep.push(file, file + ".pending");
   }
-  assert.equal(append({ protectPaths: [keep[4]] }), true);
+  assert.equal(append(), true);
+  assert.ok(existsSync(retired), "telemetry never evicts an archive");
+  assert.equal(admit({ protectPaths: [keep[4]] }).ok, true);
   assert.equal(existsSync(retired), false);
   flushDrainStats(root, [{ kind: "cut", saved: 125, afterPrefix: 5 }], { sid: "mine" });
   assert.equal(read(CUTS_NAME)[0].saved, 125);
@@ -68,28 +71,26 @@ test("#236 recovered fence reclaims only retired siblings and the decisions ledg
   assert.equal(existsSync(join(root, MAINTENANCE_NAME)), false);
 });
 
-test("#236 a genuinely full recovered root reports a bounded diagnostic and retries", t => {
-  const { root, plant, read, append } = fixture(t);
+test("#236 a full recovered archive still records decisions and retries backup admission", t => {
+  const { root, plant, read, append, admit } = fixture(t);
   const file = plant("live", process.pid, cap + 7);
-  for (let i = 0; i < 4; i++) assert.equal(append(), false);
-  const rows = read(MAINTENANCE_NAME);
-  assert.equal(rows.length, 1);
-  const [row] = rows;
-  assert.equal(row.event, "decision-write-blocked");
-  assert.equal(row.reason, "capacity");
-  assert.equal(row.sharedOverlap, true);
-  assert.equal(row.used, cap + 7);
-  assert.equal(row.cap, cap);
-  assert.equal(row.oversize, false);
-  assert.ok(row.incomingBytes > 0);
+  for (let i = 0; i < 4; i++) assert.equal(append(), true);
+  const refused = admit();
+  assert.equal(refused.ok, false);
+  assert.equal(refused.used, cap + 7);
+  assert.equal(refused.cap, cap);
+  assert.equal(refused.deleted, 0);
   assert.equal(existsSync(file), true);
+  assert.equal(existsSync(join(root, MAINTENANCE_NAME)), false);
   writeFileSync(join(root, "live", "owner"), String(dead));
+  assert.equal(admit().ok, true);
+  assert.equal(existsSync(file), false);
   assert.equal(append(), true);
-  assert.equal(read(DECISIONS_NAME).length, 1);
+  assert.equal(read(DECISIONS_NAME).length, 5);
 });
 
 test("#236 a concurrent process cannot publish during reclaimed-session selection", t => {
-  const { root, plant, append } = fixture(t);
+  const { root, plant, admit } = fixture(t);
   const file = plant("retired", dead, cap);
   const child = `
     import { withShadowRoot } from ${JSON.stringify(new URL("../shadow.js", import.meta.url))};
@@ -103,24 +104,24 @@ test("#236 a concurrent process cannot publish during reclaimed-session selectio
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(file));
   });
-  assert.equal(append(), true);
+  assert.equal(admit().ok, true);
   assert.ok(!existsSync(file));
 });
 
 test("#236 a dead recovery claimant cannot strand the next generation", t => {
-  const { root, plant, append } = fixture(t);
+  const { root, plant, admit } = fixture(t);
   const old = join(root, ".spine-rotation.claim-rotation");
   const record = dead + ":" + "a".repeat(48) + "\n";
   writeFileSync(old, record);
   const raw = plant("retired", dead, cap, "raw-1234567890abcdef.txt");
-  assert.equal(append(), true);
+  assert.equal(admit().ok, true);
   assert.equal(existsSync(raw), false);
   assert.equal(readFileSync(old, "utf8"), record);
 });
 
 for (const change of ["revival", "replacement", "pending", "unknown"]) {
   test("#236 reject " + change + " between discovery and reclamation", t => {
-    const { root, plant, append } = fixture(t);
+    const { root, plant, admit } = fixture(t);
     const file = plant("retired", dead, cap);
     let probes = 0;
     const alive = () => {
@@ -132,25 +133,33 @@ for (const change of ["revival", "replacement", "pending", "unknown"]) {
       }
       return false;
     };
-    assert.equal(append({ rotationIO: { alive } }), false);
+    assert.equal(admit({ alive }).ok, false);
     assert.ok(probes >= 3);
     assert.ok(existsSync(file));
     if (change === "pending") assert.ok(existsSync(file + ".pending"));
   });
 }
 
-test("#236 oversize and incomplete scans report a reason without logging decision content", t => {
-  const { root, append, read } = fixture(t);
+test("#236 log admission and incomplete archive scans are independent and diagnostics omit content", t => {
+  const { root, append, read, admit } = fixture(t);
   const legacy = join(root, "cut-2-abcdef12.txt");
   writeFileSync(legacy, "legacy");
   const secret = "private".repeat(cap);
-  assert.equal(appendDecision(root, { sid: "mine", secret }), false);
+  for (let i = 0; i < 4; i++) assert.equal(appendDecision(root, { sid: "mine", secret }, { logCap: cap }), false);
+  const [row] = read(MAINTENANCE_NAME);
+  assert.equal(row.event, "decision-write-blocked");
+  assert.equal(row.cap, cap);
+  assert.ok(row.incomingBytes > cap);
   assert.equal(readFileSync(legacy, "utf8"), "legacy");
   assert.ok(!readFileSync(join(root, MAINTENANCE_NAME), "utf8").includes("private"));
   assert.equal(append(), true);
-  assert.equal(append({ rotationIO: { readdir() { throw Error("EIO"); } } }), false);
-  assert.deepEqual(read(MAINTENANCE_NAME).map(r => [r.reason, r.oversize]),
-    [["oversize", true], ["scan-incomplete", false]]);
+  const scan = admit({ readdir() { throw Error("EIO"); } });
+  assert.equal(scan.ok, false);
+  assert.equal(scan.reason, "scan-incomplete");
+  assert.equal(scan.deleted, 0);
+  assert.equal(readFileSync(legacy, "utf8"), "legacy");
+  assert.deepEqual(read(MAINTENANCE_NAME).map(r => [r.result, r.reason, r.oversize]),
+    [["blocked", "oversize", true], ["resumed", undefined, undefined]]);
 });
 
 test("#236 an active recovery claim blocks rotation and reports unknown usage", t => {

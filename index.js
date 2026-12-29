@@ -38,7 +38,7 @@ import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradi
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
-  appendDecision,
+  appendDecisionResult,
   appendMaintenanceStatus,
   clearSessionCutPending,
   directoryIdentity,
@@ -76,6 +76,24 @@ import { loadSummaryProfile } from "./summary-profile.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
+
+// The journal owns maintenance events. Deduplicate UI warnings per engine.
+const blockedDecisionLogs = new WeakMap();
+function observeDecisionWrite(engine, root, result) {
+  const owner = engine[cordisOriginal] ?? engine;
+  if (result === true) {
+    if (blockedDecisionLogs.get(owner) === root) blockedDecisionLogs.delete(owner);
+    return true;
+  }
+  if (result?.reason !== "decision-capacity") return false;
+  if (blockedDecisionLogs.get(owner) === root) return false;
+  blockedDecisionLogs.set(owner, root);
+  const { reason, used, cap } = result;
+  try {
+    engine.ctx.logger?.warn?.(`Live Compact: ${reason}，单条决策记录 ${used} 字节超过日志上限 ${cap}，已跳过该条。`);
+  } catch { /* Diagnostics cannot make maintenance fail. */ }
+  return false;
+}
 
 function startMaintenanceStatus(state, turn, turnEndSeq, stepEndSeq) {
   const hasTurn = Number.isSafeInteger(turn) && turn >= 0;
@@ -1156,7 +1174,7 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
   const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
-    prefixReceipt, onMainThreadReclaim };
+    prefixReceipt, ingress: payload.operation === "ingress", onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
@@ -3240,6 +3258,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     finally { clearTimeout(timer); }
   }
 
+  pendingIngressWrites() {
+    const entry = shadowWorkers.get(String(shadowDirectory()));
+    if (!entry || entry.retired || entry.timedOut) return;
+    // Only dispatched saves can own the lock. Their receipts free slots
+    // before waking the caller, which then checks for a newly dispatched save.
+    const saves = [...entry.pending.values()].filter(task => task.ingress);
+    if (saves.length) return Promise.allSettled(saves.map(task => task.promise));
+  }
+
   // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
   async saveIngressAsync(agent, archive) {
     if (this.disposed || this.standDown() || shadowAccessFused()) return;
@@ -3262,11 +3289,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           shadowFileIdentity(pair.file) === pair.fileId && shadowFileIdentity(pair.meta) === pair.metaId,
         // Stage a write without dispatching it. Only the adopting hook may commit.
         record: (details) => {
-          const protection = this.shadowProtection(state, session);
-          protection.protectPaths.push(pair.file, pair.meta);
           const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
-          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
-            .then((ok) => { if (!ok) warn(); }, warn);
+          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details })
+            .then(result => {
+              if (this.disposed || shadow !== shadowDirectory() || cap !== shadowMaxBytes()) return;
+              if (!result) warn();
+              else observeDecisionWrite(this, shadow, result);
+            }, warn);
         },
       };
     } finally {
@@ -3293,8 +3322,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   recordDecision(state, record = {}) {
     const key = state?.key || DEFAULT_KEY;
-    const session = liveAgentOf(state)?.session;
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, this.shadowProtection(state, session));
+    const shadow = shadowDirectory();
+    return observeDecisionWrite(this, shadow, appendDecisionResult(shadow, { sid: key, ...record }));
   }
 
   shadowProtection(state, session, cardRawPaths = []) {

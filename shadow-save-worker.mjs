@@ -1,6 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import {
-  appendDecision, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
+  appendDecisionResult, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
   saveShadowTransaction, shadowAccessFused, shadowDirectory, shadowFileIdentity, shadowMaxBytes, unregisterSelfWorkerOwner,
 } from "./shadow.js";
 
@@ -39,7 +39,7 @@ async function ingressTask(payload) {
   }
   if (payload.operation === "ingress-metrics") {
     const { details } = payload;
-    const recorded = appendDecision(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
+    const recorded = appendDecisionResult(shadow, { sid, ...details, kind: "ingress-offload" });
     recordHybridStats(shadow, "ingressOffloadCount", details.ingressSavedTokens);
     return recorded;
   }

@@ -61,10 +61,6 @@ const lockedFiles = new Map();
 const MAX_LOCK_ENTRIES = 4096;
 let shadowFuseState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 const shadowWarnings = new Set();
-const DECISION_ROTATION_INTERVAL_MS = 1000;
-const decisionRotationAt = new Map();
-const decisionUsageBytes = new Map();
-const decisionUsageMtime = new Map();
 const decisionBlockedAt = new Map();
 
 // No shared byte ledger. A positively dead holder leaves an immutable fence:
@@ -520,8 +516,11 @@ function verifyRotationScope() {
   try {
     verifyRotationGuard(rotationScope.root, rotationScope.identity, rotationScope.guard);
     const claim = rotationScope.reclaimClaim;
-    if (claim && shadowFileIdentity(claim.path) !== claim.identity)
-      throw new Error("recovered rotation claim changed");
+    if (claim) {
+      const current = readClaim(claim.path);
+      if (current?.identity !== claim.identity || current.pid !== process.pid || current.token !== rotationOwner)
+        throw new Error("recovered rotation claim changed");
+    }
   } catch (error) {
     shadowUsage = null;
     throw coordinationError(error);
@@ -3307,113 +3306,64 @@ export const STATS_NAME = "spine-stats.json";
 export const CUTS_NAME = "spine-cuts.jsonl";
 export const DECISIONS_NAME = "spine-decisions.jsonl";
 export const MAINTENANCE_NAME = "spine-maintenance.jsonl";
+const DECISION_LOG_MAX_BYTES = 1024 * 1024;
 const CUTS_LOG_MAX_BYTES = 1024 * 1024;
 const MAINTENANCE_LOG_MAX_BYTES = 256 * 1024;
 
 // Independent of shadow capacity and the decisions ledger. Bound both the
 // on-disk log and the in-process throttle, and never log the decision payload.
-function decisionBlocked(root, now, incomingBytes, { used, cap, oversize = false, failed, reason }) {
-  const last = decisionBlockedAt.get(root);
-  if (last !== undefined && now >= last && now - last < 60000) return false;
+function decisionBlocked(root, reason, incomingBytes, cap) {
+  const now = Date.now(), last = decisionBlockedAt.get(root);
+  if (last !== undefined && now >= last && now - last < 60000) return;
   if (appendMaintenanceStatus(root, {
-    event: "decision-write-blocked",
-    reason: reason ?? (oversize ? "oversize" : failed ? "rotation-failed" : "capacity"),
-    used, incomingBytes, cap, sharedOverlap: rotationScope ? !rotationScope.guard.owned : null, oversize,
+    event: "decision-write-blocked", phase: "decision-log", result: "blocked", reason,
+    used: null, incomingBytes, cap, sharedOverlap: rotationScope ? !rotationScope.guard.owned : null,
+    oversize: incomingBytes > cap,
   })) {
     if (decisionBlockedAt.size >= 256) decisionBlockedAt.delete(decisionBlockedAt.keys().next().value);
     decisionBlockedAt.set(root, now);
   }
-  return false;
 }
 
-export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO = {} } = {}) {
-  let incomingBytes, entered = false;
+export function appendDecision(dir, record, options) {
+  return appendDecisionResult(dir, record, options) === true;
+}
+
+// Decisions are telemetry: never scan or evict a backup to record an observation.
+export function appendDecisionResult(dir, record = {}, { logCap = DECISION_LOG_MAX_BYTES } = {}) {
+  let incomingBytes, root;
   try {
-    if (!existsSync(dir)) return false;
-    const body = `${JSON.stringify({
-      v: 1,
-      ts: new Date().toISOString(),
-      ...record,
-    })}\n`;
-    incomingBytes = Buffer.byteLength(body, "utf8");
-    const file = join(dir, DECISIONS_NAME);
-    return withShadowRoot(dir, () => {
-      entered = true;
-      const path = scopedFile(file, rotationScope.root);
-      if (!path) throw coordinationError(new Error("shadow decision outside root scope"));
-      const rotationKey = rotationScope.root;
-      const now = Date.now();
-      const lastRotation = decisionRotationAt.get(rotationKey) || 0;
-      const cap = shadowMaxBytes();
-      let knownUsage = decisionUsageBytes.get(rotationKey);
-      let rootMtime = null;
-      try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
-      const knownMtime = decisionUsageMtime.get(rotationKey);
-      const fastPath = rotationScope.exclusive && shadowUsage?.root === rotationKey &&
-        shadowUsage?.identity === rotationScope.identity &&
-        now - lastRotation < DECISION_ROTATION_INTERVAL_MS &&
-        Number.isSafeInteger(knownUsage) && rootMtime !== null && knownMtime === rootMtime;
-      if (!fastPath) {
-        const rotation = rotateShadowLocked({
-          ...rotationIO,
-          incomingBytes,
-          allowOversize: false,
-          protectPath: path,
-          protectPaths,
-          sessionKey: record.sid || record.sessionId || "default",
-          cap,
-        });
-        if (!rotation.ok || rotation.oversize) return decisionBlocked(rotationKey, now, incomingBytes, rotation);
-        decisionRotationAt.set(rotationKey, now);
-        knownUsage = rotation.used;
-        decisionUsageBytes.set(rotationKey, knownUsage);
-        try { decisionUsageMtime.set(rotationKey, statSync(rotationKey).mtimeMs); } catch {}
-      } else if (Number.isSafeInteger(knownUsage) && knownUsage + incomingBytes > cap) {
-        return decisionBlocked(rotationKey, now, incomingBytes, { used: knownUsage, cap, oversize: incomingBytes > cap });
-      }
-      if (existsSync(path)) {
-        const beforeOpen = lstatSync(path, { bigint: true });
-        if (!beforeOpen.isFile() || beforeOpen.nlink !== 1n) {
-          throw coordinationError(new Error("shadow decision is not a single-link regular file"));
-        }
-        const noFollow = fsConstants.O_NOFOLLOW;
-        const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | (noFollow ?? 0));
-        try {
-          const opened = fstatSync(fd, { bigint: true });
-          const named = lstatSync(path, { bigint: true });
-          if (!opened.isFile() || opened.nlink !== 1n || !named.isFile() || named.nlink !== 1n ||
-              opened.dev !== named.dev || opened.ino !== named.ino) {
-            throw coordinationError(new Error("shadow decision identity changed"));
-          }
-          writeFileSync(fd, body);
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-        if (shadowUsage && isPluginShadowName(basename(path))) {
-          shadowUsage.bytes += Buffer.byteLength(body, "utf8");
-        }
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      } else {
-        writeShadowFileLocked(path, body, {}, {
-          exclusive: false,
-          write: writeFileSync,
-          unlink: unlinkSync,
-          accessPath: file,
-        });
-        decisionUsageBytes.set(rotationKey, (knownUsage ?? 0) + incomingBytes);
-        if (rootMtime !== null) decisionUsageMtime.set(rotationKey, rootMtime);
-      }
-      decisionBlockedAt.delete(rotationKey);
-      return true;
+    if (!Number.isSafeInteger(logCap) || logCap <= 0 || logCap > DECISION_LOG_MAX_BYTES) return false;
+    root = realDirectory(dir);
+    const body = JSON.stringify({ v: 1, ts: new Date().toISOString(), ...record }) + "\n";
+    incomingBytes = Buffer.byteLength(body);
+    if (incomingBytes > logCap) {
+      decisionBlocked(root, "oversize", incomingBytes, logCap);
+      return { reason: "decision-capacity", used: incomingBytes, cap: logCap };
+    }
+    const ok = withShadowRoot(root, () => {
+      const write = () => {
+        // Legacy journals can predate their private parent. POSIX creation
+        // and rollover both require a verified 0700 directory.
+        if (process.platform !== "win32") tightenShadow(root, "dir");
+        verifyRotationScope();
+        appendBoundedLog(join(root, DECISIONS_NAME), body, logCap, true);
+        return true;
+      };
+      // Only linkless fallback without a recovery claim needs a second mutex.
+      return rotationScope.guard.owned || rotationScope.reclaimClaim ? write() : withCutStatsLock(root, write);
     });
+    if (ok !== true) {
+      decisionBlocked(root, "log-busy", incomingBytes, logCap);
+      return false;
+    }
+    if (decisionBlockedAt.delete(root)) {
+      appendMaintenanceStatus(root, { event: "decision-write-resumed", phase: "decision-log", result: "resumed" });
+    }
+    return true;
   } catch (error) {
-    if (!entered && error?.code === "ESHADOWBUSY" && incomingBytes) {
-      const cap = shadowMaxBytes();
-      return decisionBlocked(dir, Date.now(), incomingBytes, {
-        reason: "rotation-busy", used: null, cap, oversize: incomingBytes > cap,
-      });
+    if (root && incomingBytes && !shadowAccessFused()) {
+      decisionBlocked(root, error?.code === "ESHADOWBUSY" ? "rotation-busy" : "log-write-failed", incomingBytes, logCap);
     }
     return false;
   }
@@ -3635,24 +3585,33 @@ function verifyLogFile(file, observed) {
   }
 }
 
-function replaceLog(file, observed, retained, incoming) {
+function replaceLog(file, observed, retained, incoming, decision) {
   const tmp = `${file}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", 0o600);
+  const identity = decision ? shadowDescriptorIdentity(fd) : "";
+  let staged;
   try {
     try {
+      if (decision) tightenCreatedShadow(tmp, fd, {}, { remember: false });
       writeFileSync(fd, Buffer.concat([retained, incoming]));
       fsyncSync(fd);
+      if (decision) staged = fstatSync(fd, { bigint: true });
     } finally {
       closeSync(fd);
     }
+    if (decision) verifyRotationScope();
     verifyLogFile(file, observed);
+    if (decision) verifyLogFile(tmp, staged);
     renameSync(tmp, file);
+    if (decision) releaseLockedFile(file);
   } finally {
-    try { unlinkSync(tmp); } catch {}
+    if (!decision || (identity && shadowFileIdentity(tmp) === identity)) {
+      try { unlinkSync(tmp); } catch {}
+    }
   }
 }
 
-function appendBoundedLog(file, body, maxBytes) {
+function appendBoundedLog(file, body, maxBytes, decision = false) {
   const bytes = Buffer.from(body);
   const incoming = bytes.length <= maxBytes
     ? bytes
@@ -3662,10 +3621,24 @@ function appendBoundedLog(file, body, maxBytes) {
     before = lstatSync(file, { bigint: true });
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    if (incoming.length) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
+    if (decision) {
+      writeShadowFileLocked(file, incoming, {}, {
+        exclusive: true, write: writeFileSync, unlink: unlinkSync, accessPath: file, root: rotationScope.root,
+      });
+    } else if (incoming.length) writeFileSync(file, incoming, { flag: "wx", mode: 0o600 });
     return;
   }
   if (!before.isFile() || before.nlink !== 1n) throw new Error("spine: unsupported log target");
+  // The Windows fuse itself reports into an existing journal. Re-entering
+  // the ACL helper would suppress that diagnostic. Creation and rollover still
+  // require a secured new file, and every append verifies the opened inode.
+  if (decision && !shadowAccessFused()) {
+    tightenShadow(file, "file");
+    const secured = lstatSync(file, { bigint: true });
+    if (!accessIdentity(before) || accessIdentity(secured) !== accessIdentity(before))
+      throw new Error("spine: decision log changed while securing");
+    before = secured;
+  }
   const fd = openSync(file, fsConstants.O_RDWR | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0));
   let observed;
   let retained;
@@ -3678,15 +3651,20 @@ function appendBoundedLog(file, body, maxBytes) {
     const last = Buffer.alloc(1);
     const complete = size === 0 || (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
     if (complete && size + incoming.length <= maxBytes) {
+      if (decision) verifyRotationScope();
       if (incoming.length) writeFileSync(fd, incoming);
+      if (decision) fsyncSync(fd);
       return;
     }
-    retained = logSuffix(fd, size, maxBytes - incoming.length);
+    // Leave room for several future appends instead of rewriting 1 MiB per record.
+    const target = decision ? Math.floor(maxBytes * 0.75) : maxBytes;
+    retained = logSuffix(fd, size, Math.max(0, target - incoming.length));
   } finally {
     closeSync(fd);
   }
-  replaceLog(file, observed, retained, incoming);
+  replaceLog(file, observed, retained, incoming, decision);
 }
+
 
 const USAGE_FILE = "spine-cut-usage.jsonl";
 
@@ -4520,7 +4498,7 @@ function writeShadowFileLocked(file, body, access, { exclusive, noLinklessFallba
     rememberShadowParent(dir);
     // Full replacement bytes are a conservative charge, even for overwrites,
     // partial writes and failed cleanup. Metadata/owner/stats are not capacity.
-    if (shadowUsage && isPluginShadowName(basename(file))) {
+    if (shadowUsage && basename(file) !== DECISIONS_NAME && isPluginShadowName(basename(file))) {
       shadowUsage.bytes += typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
     }
     write(fd, body);
@@ -4657,11 +4635,6 @@ function writeShadowFileLocked(file, body, access, { exclusive, noLinklessFallba
     // staging 临时名一次性且永不复用：发布后其锁表条目已成死重，随 rename 同步
     // 释放，避免每次保存向 lockedFiles 残留一个永不复用的条目。
     releaseLockedFile(target);
-    if (basename(file) !== DECISIONS_NAME) {
-      decisionRotationAt.delete(rotationScope.root);
-      decisionUsageBytes.delete(rotationScope.root);
-      decisionUsageMtime.delete(rotationScope.root);
-    }
 
     // Keep the caller's spelling for the permission cache/runner. The opened
     // descriptor and the final path now refer to the same published object.
@@ -4864,7 +4837,7 @@ function scanShadowEntries(dir, alive, {
     return entries;
   }
   for (const entry of names) {
-    if (entry.name === ROTATION_LOCK) continue;
+    if (entry.name === ROTATION_LOCK || entry.name === DECISIONS_NAME) continue;
     const path = resolve(dir, entry.name);
     if (entry.isFile() && isPluginShadowName(entry.name)) {
       try {
@@ -5170,8 +5143,7 @@ function rotateShadowLocked({
   if (!validBytes) {
     return { ok: false, deleted: 0, freed: 0, used, cap, oversize, failed: true, reason: "invalid-measurement" };
   }
-  // Backups can use the oversize exception. A decision can never use it,
-  // so do not evict any file for a record that cannot possibly be admitted.
+  // Callers can explicitly decline the oversize exception.
   if (oversize && !allowOversize)
     return { ok: false, deleted: 0, freed: 0, used, cap, oversize, failed: false };
   const publishUsage = () => {
@@ -5192,11 +5164,19 @@ function rotateShadowLocked({
   const checkRawPins = Number.isSafeInteger(protectCurrentRawAfterSeq);
   const checkPinRing = Number.isSafeInteger(protectCurrentRawPinRing);
   const pinState = checkRawPins ? readRawPins(sessionPath) : null;
+  // A junction may point the current session at a differently named sibling.
+  let currentDir = sessionPath;
+  if (rotationScope.reclaimClaim) {
+    try { currentDir = realDirectory(sessionPath); } catch (error) {
+      if (error?.code !== "ENOENT") currentDir = null;
+    }
+  }
   // Use the same predicate to price capacity and to revalidate each
   // deletion. In particular a protected raw must never subsidize a cut.
   function eligible(file) {
     if (sharedOverlap && file.name === DECISIONS_NAME) return;
     if (sharedOverlap && !file.legacy) {
+      if (!currentDir || dirname(file.path) === currentDir) return;
       // Only pressure, never an oversize exception, justifies this path.
       const proof = !oversize && !pendingDirs.has(dirname(file.path)) && retiredSibling(file, current, alive);
       if (!proof || (retired.has(file) && retired.get(file) !== proof)) return;

@@ -121,11 +121,12 @@ function register(tools, engines, pairing) {
       const engine = owner(exec.agent);
       if (!engine) throw Error("No active Live Compact session");
       const session = exec.agent.session;
-      // Reads and folds can synchronously rotate the same root as a sibling
-      // session's metrics. Wait here, never after accepting a preview.
-      let metrics;
-      while ((metrics = pendingIngressMetrics())) {
-        await metrics;
+      // A deferred metrics receipt can wake this read while the next archive
+      // is already writing. A synchronous recall log must not steal its lock.
+      let pending;
+      while ((pending = pendingIngressMetrics() ?? (args?.action === "read" && engine.pendingIngressWrites?.()))) {
+        await pending;
+        exec.signal?.throwIfAborted();
         if (owner(exec.agent) !== engine || exec.agent.session !== session)
           throw Error("No active Live Compact session");
       }
