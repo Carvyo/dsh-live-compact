@@ -346,6 +346,65 @@ try {
     assert.ok(queue.terminated);
   }
 
+  enter("prefix timeout cannot release an ingress write");
+  {
+    let dispose;
+    const owner = await setup({ after(fn) { dispose = fn; } });
+    owner.begin();
+    const { engine, agent } = owner;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : timer(fn, ms, ...args);
+    try {
+      const receipt = engine.writePrefixReceipt(process.env.SPINE_SHADOW_DIR, "shared", { through: 55 });
+      const save = () => engine.saveIngressAsync(agent, { target: "ingress:pending", body: "pending" });
+      const write = save();
+      const queue = workers.at(-1);
+      async function stillBlocked() {
+        const pending = engine.pendingIngressWrites();
+        assert.ok(pending, "unacknowledged ingress must block recall");
+        const released = await Promise.race([pending.then(() => true), tick().then(() => false)]);
+        assert.equal(released, false);
+      }
+      try {
+        assert.deepEqual(queue.posts.map(p => p.payload.operation), ["prefix-receipt", "ingress"]);
+        timers.shift()();
+        await assert.rejects(receipt, { code: "ESHADOWWORKER" });
+        queue.complete(0);
+        await stillBlocked();
+      } finally {
+        queue.complete(1);
+        await write;
+      }
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const late = save();
+      timers.shift()();
+      await assert.rejects(late, { code: "ESHADOWWORKER" });
+      await stillBlocked();
+      queue.complete(2);
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const stalled = save();
+      timers.shift()();
+      await assert.rejects(stalled, { code: "ESHADOWWORKER" });
+      const exit = Promise.withResolvers();
+      queue.terminate = () => exit.promise;
+      timers.shift()();
+      await stillBlocked();
+      const terminating = engine.pendingIngressWrites();
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await terminating;
+      assert.equal(engine.pendingIngressWrites(), undefined);
+    } finally {
+      globalThis.setTimeout = timer;
+      await dispose();
+    }
+  }
+
   enter("prefix receipt timeout and recovery");
   {
     let dispose;

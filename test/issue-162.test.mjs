@@ -159,3 +159,26 @@ test("#162 cache evidence is confined to the observed route and endpoint", async
   route = a;
   assert.equal(x.engine.engineFor(x.agent).source, "observed-cache");
 });
+
+test("#162 endpoint-free history cannot borrow the lookup endpoint or override proven usage", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const model = { provider: "private", model: "same" };
+  const a = { ...model, baseURL: "custom+ipc://a" }, b = { ...model, baseURL: "custom+ipc://b" };
+  const usage = { type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: model } } };
+  const events = [usage];
+  const lookup = route => {
+    x.engine.providerRoute = () => route;
+    return x.engine.engineFor(x.agent, events);
+  };
+  const unknown = { engine: "local", source: "unknown" };
+  assert.deepEqual(lookup(b), unknown);
+  assert.deepEqual(lookup(a), unknown);
+  assert.equal(lookup(model).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: a } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: model } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
+});

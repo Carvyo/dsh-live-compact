@@ -518,8 +518,8 @@ function observedCache(session, events, route) {
     if (![usage?.cacheReadTokens, usage?.cacheWriteTokens].some(n => Number.isSafeInteger(n) && n > 0)) continue;
     const source = event.data?.message?.source ?? event.data;
     const origin = modelRoute(source) ?? modelRoute(history.route) ?? route;
-    const url = endpoint(source) || (sameRoute(history.route, origin) && endpoint(history.route)) ||
-      (sameRoute(origin, route) ? endpoint(route) : "");
+    // Endpoint-free history is evidence only for an endpoint-free lookup.
+    const url = endpoint(source) || (sameRoute(history.route, origin) ? endpoint(history.route) : "");
     history.routes.add(key(origin, url));
   }
   return history.routes.has(key(route, endpoint(route)));
@@ -843,6 +843,29 @@ const SHADOW_WORKER_MAX_INFLIGHT_BYTES = 128 * 1024 * 1024;
 
 const shadowWorkers = new Map();
 
+// A caller deadline can expire (and the FIFO can retire) while the worker
+// still holds the rotation lock. Keep dispatched writes visible across pool
+// replacement until the corresponding reply or confirmed worker exit.
+const ingressWrites = new Map();
+
+function beginIngressWrite(entry, id) {
+  let writes = ingressWrites.get(entry.root);
+  if (!writes) ingressWrites.set(entry.root, writes = new Set());
+  const { promise, resolve } = Promise.withResolvers();
+  writes.add(promise);
+  entry.ingress.set(id, () => {
+    entry.ingress.delete(id);
+    writes.delete(promise);
+    if (!writes.size) ingressWrites.delete(entry.root);
+    resolve();
+  });
+}
+
+function recoverExitedWorker(entry) {
+  for (const finish of entry.ingress.values()) finish();
+  recoverTimedOutShadowWorker(entry.root, entry.ownerToken);
+}
+
 function shadowWorkerFor(root) {
   const key = String(root);
   let entry = shadowWorkers.get(key);
@@ -875,7 +898,7 @@ function shadowWorkerFor(root) {
   }
   entry = {
     worker, root: key, ownerToken, owners: new Set(), retiring: false, retired: false,
-    nextId: 1, pending: new Map(), waiters: [], inflightTasks: 0, inflightBytes: 0,
+    nextId: 1, pending: new Map(), ingress: new Map(), waiters: [], inflightTasks: 0, inflightBytes: 0,
     idleTimer: null, recoveryTimer: null, timedOut: false,
   };
   const removeEntry = () => {
@@ -890,7 +913,7 @@ function shadowWorkerFor(root) {
       entry.retired = true;
       removeEntry();
       worker.terminate()
-        .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+        .then(() => recoverExitedWorker(entry))
         .catch(() => {});
     }, SHADOW_WORKER_IDLE_MS);
     entry.idleTimer.unref?.();
@@ -916,10 +939,11 @@ function shadowWorkerFor(root) {
     failShadowWaiters(entry, error);
     removeEntry();
     worker.terminate()
-      .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+      .then(() => recoverExitedWorker(entry))
       .catch(() => {});
   };
   worker.on("message", (message) => {
+    entry.ingress.get(message?.id)?.();
     const task = entry.pending.get(message?.id);
     const needsReclaimAck = Boolean(message?.ok && message?.result?.reason === "retry-main-thread-reclaim");
     if (!task) {
@@ -976,6 +1000,7 @@ function shadowWorkerFor(root) {
   });
   worker.on("error", (error) => fail(error));
   worker.on("exit", (code) => {
+    for (const finish of entry.ingress.values()) finish();
     if (entry.pending.size || entry.waiters.length || (!entry.retired && code !== 0)) {
       fail(Object.assign(new Error(`spine: shadow worker exited ${code}`), { code: "ESHADOWWORKER" }));
     } else {
@@ -1059,7 +1084,7 @@ function dispatchShadowTask(entry, payload, task) {
         entry.worker.terminate()
           .then(() => {
             entry.removeEntry?.();
-            recoverTimedOutShadowWorker(entry.root, entry.ownerToken);
+            recoverExitedWorker(entry);
           })
           .catch(() => {});
       }, SHADOW_WORKER_RECOVERY_MS);
@@ -1071,8 +1096,10 @@ function dispatchShadowTask(entry, payload, task) {
   task.timer = timer;
   entry.pending.set(id, task);
   try {
+    if (task.ingress) beginIngressWrite(entry, id);
     postShadowTaskMessage(entry, id, payload);
   } catch (error) {
+    entry.ingress.get(id)?.();
     clearTimeout(timer);
     entry.pending.delete(id);
     task.reject(error);
@@ -1150,7 +1177,7 @@ async function retireShadowWorkerEntry(entry) {
   if (entry.idleTimer) clearTimeout(entry.idleTimer);
   entry.idleTimer = null;
   await entry.worker.terminate()
-    .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+    .then(() => recoverExitedWorker(entry))
     .catch(() => {});
 }
 
@@ -1224,7 +1251,7 @@ function failShadowWorker(entry, error) {
     if (value === entry) shadowWorkers.delete(key);
   }
   entry.worker.terminate()
-    .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+    .then(() => recoverExitedWorker(entry))
     .catch(() => {});
 }
 
@@ -2642,6 +2669,11 @@ function assertCompactionOwner(engine, agent, session) {
   if (!ownsCompaction(engine, agent, session)) throw new Error("spine: compaction ownership lost");
 }
 
+// Basic forwards the summary array but drops extra fields from the result.
+// Bind the receipt to that exact array until the durable summary is appended.
+// An explicit null distinguishes a failed backup from a legacy checkpoint.
+const officialBackupTargets = new WeakMap();
+
 // Basic publishes compaction/summary synchronously, after its last stability
 // check. A listener can rebind the preset before Basic appends the checkpoint.
 // Keep the real Session identity for projections, observers and generation counts.
@@ -2658,6 +2690,10 @@ function guardOfficialCommit(engine, agent, session, receipt) {
     if (type === "compaction/start" && id === undefined) {
       assertCompactionOwner(engine, agent, session);
       id = data.compactionId;
+    }
+    if (id !== undefined && type === "compaction/summary" && data.compactionId === id &&
+        officialBackupTargets.has(data.summary)) {
+      data = { ...data, officialBackup: officialBackupTargets.get(data.summary) };
     }
     if (id !== undefined && type === "user/message" && data.source?.kind === "compact-checkpoint" &&
         data.source.compactionId === id && options[0]?.surfaceOp?.op === "replace") {
@@ -3274,12 +3310,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   pendingIngressWrites() {
-    const entry = shadowWorkers.get(String(shadowDirectory()));
-    if (!entry || entry.retired || entry.timedOut) return;
-    // Only dispatched saves can own the lock. Their receipts free slots
-    // before waking the caller, which then checks for a newly dispatched save.
-    const saves = [...entry.pending.values()].filter(task => task.ingress);
-    if (saves.length) return Promise.allSettled(saves.map(task => task.promise));
+    const writes = ingressWrites.get(String(shadowDirectory()));
+    if (writes?.size) return Promise.all(writes);
   }
 
   // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
@@ -5193,6 +5225,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const priceEvent = localPrune ? session.append("compaction/prune", price) : session.append("compaction/summary", {
           compactionId,
           summary,
+          ...officialBackupTargets.has(summarized.summary) ? { officialBackup: officialBackupTargets.get(summarized.summary) } : {},
           ...rawOutput === undefined ? {} : { rawOutput },
           ...price,
           provider: summarized.provider,
@@ -7560,12 +7593,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       }
       assertCompactionOwner(this, agent, session);
+      let officialTarget = null;
       if (officialSaved && existsSync(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
         const match = /^official-(\d+-[a-f0-9]{8})\.txt$/.exec(basename(officialShadowFile));
         if (match && officialResult && Array.isArray(officialResult.summary) && officialResult.summary.length) {
-          const officialTarget = `official:${match[1]}`;
+          officialTarget = `official:${match[1]}`;
           const alreadyTagged = officialResult.summary.some((block) => {
             const text = typeof block === "string" ? block : typeof block?.text === "string" ? block.text : "";
             return text.includes(`[shadow:${officialTarget}]`);
@@ -7585,6 +7619,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         officialResult = { ...officialResult, summary: [...officialResult.summary, { type: "text",
           text: "[Live Compact: No verified backup. Never invent or redefine missing codes, definitions, schemas or mappings. Inspect the original or ask the user/parent agent.]" }] };
       }
+      if (Array.isArray(officialResult?.summary)) officialBackupTargets.set(officialResult.summary, officialTarget);
       return officialResult;
     } finally {
       if (officialShadowFile) {

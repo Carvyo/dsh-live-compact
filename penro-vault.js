@@ -55,7 +55,12 @@ function summaryBlocksText(blocks) {
 
 // A generated footer follows the model output, which can quote older markers.
 // Legacy summaries may have a single bare pointer without a footer.
-function officialIndexTarget(blocks) {
+function officialIndexTarget(data) {
+  if (Object.hasOwn(data, "officialBackup")) {
+    const target = data.officialBackup;
+    return typeof target === "string" && /^official:\d+-[a-f0-9]{8}$/.test(target) ? target : undefined;
+  }
+  const blocks = data.summary;
   let footer, bare, ambiguous = false;
   const pattern = /\[shadow:(official:\d+-[a-f0-9]{8})\](\r?\n\[Live Compact official backup:)?/g;
   for (const [, id, attached] of summaryBlocksText(blocks).matchAll(pattern)) {
@@ -84,7 +89,7 @@ function visibleIndex(session) {
     else {
       const ref = seq > 0 && source?.kind === "compact-checkpoint" ? session.eventAt(seq - 1) : undefined;
       if (event.seq !== seq || ref?.seq !== seq - 1 || replacementKind(event, ref) !== "native") continue;
-      const backup = officialIndexTarget(ref.data?.summary);
+      const backup = officialIndexTarget(ref.data);
       if (backup && !seenOfficial.has(backup)) {
         seenOfficial.add(backup);
         rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
@@ -256,7 +261,8 @@ function lookup(session, target, resultSeq) {
     if (!/^\d+-[a-f0-9]{8}$/.test(id)) denied();
     const marker = `[shadow:official:${id}]`;
     const authorized = events.some(
-      (e) => e.type === "compaction/summary" && summaryBlocksText(e.data?.summary).includes(marker),
+      (e) => e.type === "compaction/summary" && e.data && (Object.hasOwn(e.data, "officialBackup")
+        ? e.data.officialBackup === target : summaryBlocksText(e.data.summary).includes(marker)),
     );
     if (!authorized) denied();
     const body = readPrivate(root, dir, join(dir, `official-${id}.txt`));

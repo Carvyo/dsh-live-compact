@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   acquireExclusiveClaimChain, recoverTimedOutShadowWorker, releaseExclusiveClaim, shadowRawPinBusBuffer,
-  attachShadowRawPinBus, registerLivePendingBackup,
+  attachShadowRawPinBus, registerLivePendingBackup, registerShadowParticipant,
   isLiveInProcessPendingBackup, registerActiveShadowWorkerOwner, unregisterActiveShadowWorkerOwner,
   appendDecision, CUTS_NAME, DECISIONS_NAME, flushDrainStats, MAINTENANCE_NAME, readCutStats, rotateShadow, withShadowRoot,
 } from "../shadow.js";
@@ -72,6 +72,154 @@ test("#236 recovery scans a retired directory a bounded number of times", t => {
     const result = admit();
     assert.ok(result.ok && result.deleted > 60);
     assert.ok(scans > 0 && scans < 10, String(scans));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const [count, raw] of [[16], [32], [64], [128], [32, true]]) {
+  test(`#236 recovery verifies dead participants linearly across ${count} ${raw ? "raw" : "cut"} unlinks`, t => {
+    const { root, plant, admit } = fixture(t);
+    const dir = join(root, "retired");
+    const prefix = join(dir, ".spine-participant-");
+    for (let i = 1; i <= count; i++) {
+      const name = raw ? `raw-${String(i).padStart(16, "0")}.txt` : `cut-${i}-abcdef12.txt`;
+      plant("retired", dead, cap, name);
+      writeFileSync(prefix + (dead - i), "");
+    }
+    let inspections = 0, probes = 0;
+    const stat = fs.lstatSync;
+    const mock = t.mock.method(fs, "lstatSync", (path, ...args) => {
+      if (typeof path === "string" && path.startsWith(prefix)) inspections++;
+      return stat(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = admit({ alive(pid) {
+        if (pid < dead && pid >= dead - count) probes++;
+        return false;
+      } });
+      assert.equal(result.deleted, count);
+      t.diagnostic(`${count} participants: ${inspections} identity checks, ${probes} liveness probes`);
+      for (const checks of [inspections, probes]) assert.ok(checks >= count && checks <= 3 * count, String(checks));
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+for (const count of [16, 32, 64, 128]) {
+  test(`#236 recovery keeps participant probes linear across ${count} metadata EBUSY failures`, t => {
+    const { root, plant, admit } = fixture(t);
+    const dir = join(root, "retired");
+    const files = [];
+    for (let i = 1; i <= count; i++) {
+      const file = plant("retired", dead, cap, `raw-${String(i).padStart(16, "0")}.txt`);
+      writeFileSync(file + ".meta.json", "{}");
+      registerShadowParticipant(dir, dead - i);
+      files.push(file);
+    }
+    let busy = 0, probes = 0;
+    const result = admit({
+      alive(pid) {
+        if (pid < dead && pid >= dead - count) probes++;
+        return false;
+      },
+      unlink(path) {
+        if (path.endsWith(".meta.json")) {
+          busy++;
+          throw Object.assign(Error("busy"), { code: "EBUSY" });
+        }
+        fs.unlinkSync(path);
+      },
+    });
+    assert.ok(result.ok);
+    assert.equal(result.deleted, count);
+    assert.equal(busy, count);
+    assert.ok(files.every(file => !existsSync(file) && existsSync(file + ".meta.json")));
+    t.diagnostic(`${count} busy sidecars: ${probes} liveness probes`);
+    assert.ok(probes >= count && probes <= 2 * count, String(probes));
+  });
+}
+
+for (const raw of [false, true]) test(`#236 direct registration during native ${raw ? "raw" : "cut"} unlink with constant directory size and nlink`, t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap,
+    raw ? `raw-${String(i).padStart(16, "0")}.txt` : `cut-${i}-abcdef12.txt`));
+  if (raw) for (const file of files) writeFileSync(file + ".meta.json", "{}");
+  if (raw) writeFileSync(join(dir, ".spine-participant-" + (dead - 1)), "");
+  const stat = fs.lstatSync;
+  let joined = false;
+  // Leave unlinkSync native. Join between the syscall and its first directory snapshot.
+  const mock = t.mock.method(fs, "lstatSync", (path, ...args) => {
+    if (path !== dir || !args[0]?.bigint) return stat(path, ...args);
+    if (!joined && files.some(file => !existsSync(file))) {
+      joined = true;
+      if (raw) writeFileSync(join(dir, ".spine-participant-" + process.pid), "");
+      else registerShadowParticipant(dir);
+    }
+    return Object.assign(stat(path, ...args), { size: 4096n, nlink: 2n });
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(joined);
+    assert.equal(result.deleted, 1);
+    assert.equal(result.ok, false);
+    assert.equal(files.filter(file => existsSync(file)).length, 2);
+    if (raw) assert.ok(files.every(file => existsSync(file + ".meta.json")));
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("#236 metadata EBUSY cannot preserve a proof after a participant joins", t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap, `raw-${String(i).padStart(16, "0")}.txt`));
+  for (const file of files) writeFileSync(file + ".meta.json", "{}");
+  const result = admit({ unlink(path) {
+    if (!path.endsWith(".meta.json")) return fs.unlinkSync(path);
+    registerShadowParticipant(dir);
+    throw Object.assign(Error("busy"), { code: "EBUSY" });
+  } });
+  assert.equal(result.deleted, 1);
+  assert.equal(result.ok, false);
+  assert.equal(files.filter(file => existsSync(file)).length, 2);
+});
+
+test("#236 recovery rejects a participant snapshot that changes during liveness checks", t => {
+  const { root, plant, admit } = fixture(t);
+  const file = plant("retired", dead, cap);
+  const prefix = join(root, "retired", ".spine-participant-");
+  writeFileSync(prefix + (dead - 1), "");
+  let probes = 0;
+  const result = admit({ alive(pid) {
+    // The first probe is discovery. Race the indexed check under the claim.
+    if (pid === dead - 1 && ++probes === 2) writeFileSync(prefix + process.pid, "");
+    return false;
+  } });
+  assert.ok(probes >= 2);
+  assert.equal(result.deleted, 0);
+  assert.ok(existsSync(file));
+});
+
+test("#236 recovery notices a live participant joining during the first unlink", t => {
+  const { root, plant, admit } = fixture(t);
+  const dir = join(root, "retired");
+  const files = [1, 2, 3].map(i => plant("retired", dead, cap, `cut-${i}-abcdef12.txt`));
+  writeFileSync(join(dir, ".spine-participant-" + (dead - 1)), "");
+  const unlink = fs.unlinkSync;
+  let joined = false;
+  const mock = t.mock.method(fs, "unlinkSync", path => {
+    unlink(path);
+    if (!joined && files.includes(path)) {
+      joined = true;
+      writeFileSync(join(dir, ".spine-participant-" + process.pid), "");
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = admit();
+    assert.ok(joined);
+    assert.equal(result.deleted, 1);
+    assert.equal(result.ok, false);
+    assert.equal(files.filter(path => existsSync(path)).length, 2);
   } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 

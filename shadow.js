@@ -2456,12 +2456,21 @@ export function registerShadowParticipant(dir, pid = process.pid) {
 
 function participantLive(dir, alive, index) {
   try {
-    for (const name of index ? index(dir).participants : readdirSync(dir)) {
+    const snapshot = index?.(dir);
+    if (snapshot?.participantLive !== undefined) return snapshot.participantLive;
+    for (const name of snapshot ? snapshot.participants : readdirSync(dir)) {
       if (!name.startsWith(PARTICIPANT)) continue;
       const suffix = name.slice(PARTICIPANT.length);
       const pid = Number(suffix);
       if (!/^[1-9]\d*$/.test(suffix) || pid > 0x7fffffff || !shadowFileIdentity(join(dir, name)) ||
-          pid === process.pid || alive(pid) !== false || (alive !== processAlive && processAlive(pid))) return true;
+          pid === process.pid || alive(pid) !== false || (alive !== processAlive && processAlive(pid))) {
+        if (snapshot) snapshot.participantLive = true;
+        return true;
+      }
+    }
+    if (snapshot) {
+      if (!index.confirm(dir, snapshot)) return true;
+      snapshot.participantLive = false;
     }
     return false;
   } catch { return true; }
@@ -3099,13 +3108,13 @@ export function markSessionCutOrphaned(dir, backupFileName, root = shadowRootFor
   }
 }
 
-function unlinkPendingSidecarLocked(backupFile) {
+function unlinkPendingSidecarLocked(backupFile, unlink = unlinkSync) {
   const pending = scopedFile(`${backupFile}.pending`, rotationScope.root);
   if (!pending) return false;
   try {
     const info = lstatSync(pending, { bigint: true });
     if (!info.isFile() || info.nlink !== 1n) return false;
-    unlinkSync(pending);
+    unlink(pending);
     return true;
   } catch (error) {
     return error?.code === "ENOENT";
@@ -5109,34 +5118,88 @@ function archiveCandidates(files, candidates) {
   return { ordered, follows };
 }
 
-// Cache only directory names for this rotation. Owner, participant PIDs,
-// marker contents and file identities are still checked at deletion time.
-function rotationIndex() {
+// Only the built-in, synchronous unlink is a single non-reentrant operation.
+// A supplied or replaced filesystem callback may also register a participant.
+const directUnlink = unlinkSync;
+
+// A participant name is immutable for the lifetime of its process. Cache
+// positive evidence of death only within a stable generation of this rotation.
+// Owners, pending markers and each candidate inode still need a final check.
+function rotationIndex(unlink) {
   const dirs = new Map();
-  function index(dir) {
+  function generation(dir) {
     const stat = lstatSync(dir, { bigint: true });
-    const id = accessIdentity(stat);
-    if (!id || !stat.isDirectory()) throw Error("invalid rotation directory");
+    if (!stat.isDirectory() || !accessIdentity(stat)) throw Error("invalid rotation directory");
+    return stat;
+  }
+  function unchanged(a, b) {
+    return accessIdentity(a) === accessIdentity(b) && a.ctimeNs === b.ctimeNs &&
+      a.mtimeNs === b.mtimeNs && a.nlink === b.nlink && a.size === b.size;
+  }
+  function index(dir) {
+    const stat = generation(dir);
     const prior = dirs.get(dir);
-    if (prior?.id === id && prior.ctime === stat.ctimeNs) return prior;
-    const entry = { id, ctime: stat.ctimeNs, participants: [], markers: new Map() };
-    for (const name of readdirSync(dir)) {
+    if (prior && unchanged(prior.stat, stat)) return prior;
+    dirs.delete(dir);
+    const names = new Set(readdirSync(dir));
+    const entry = { stat, names, participants: [], markers: new Map() };
+    for (const name of names) {
       if (name.startsWith(PARTICIPANT)) entry.participants.push(name);
       const base = /^(raw-.*?\.txt)\.(?:wxi?-|wx$)/.exec(name)?.[1];
       if (!base) continue;
       if (!entry.markers.has(base)) entry.markers.set(base, []);
       entry.markers.get(base).push(name);
     }
+    if (!unchanged(stat, generation(dir))) throw Error("unstable rotation directory");
     dirs.set(dir, entry);
     return entry;
   }
-  index.removed = dir => {
+  // Check the actual membership once after the PID probes, even on a
+  // filesystem where two directory changes can share a timestamp.
+  function matches(dir, names, stat) {
+    const current = readdirSync(dir);
+    return current.length === names.size && current.every(name => names.has(name)) &&
+      unchanged(stat, generation(dir));
+  }
+  index.confirm = (dir, entry) => {
+    if (matches(dir, entry.names, entry.stat)) return true;
+    dirs.delete(dir);
+    return false;
+  };
+  index.unlink = path => {
+    const dir = dirname(path);
     const entry = dirs.get(dir);
-    if (!entry) return;
+    const name = basename(path);
+    // A raw may have no metadata. A failed attempt to remove an absent
+    // sidecar does not advance the generation or discard the cached proof.
+    if (!entry || !entry.names.has(name)) return unlink(path);
+    const { names, stat } = entry;
+    if (!unchanged(stat, generation(dir))) {
+      dirs.delete(dir);
+      if (rotationScope.reclaiming) throw coordinationError(new Error("rotation directory changed"));
+      return unlink(path);
+    }
+    const counted = stat.nlink === BigInt(names.size + 2);
+    // A busy sidecar leaves the proof intact. The next lookup still checks
+    // the original generation before reusing any participant decisions.
+    unlink(path);
+    dirs.delete(dir);
     try {
-      const stat = lstatSync(dir, { bigint: true });
-      if (accessIdentity(stat) === entry.id) entry.ctime = stat.ctimeNs;
-    } catch { dirs.delete(dir); }
+      const next = generation(dir);
+      if (accessIdentity(next) !== accessIdentity(stat)) return;
+      names.delete(name);
+      const guarded = unlink === directUnlink && (rotationScope.guard.owned || rotationScope.reclaimClaim);
+      if (guarded) {
+        verifyRotationScope();
+        if (next.nlink !== stat.nlink - (counted ? 1n : 0n) ||
+            next.size > stat.size || next.mtimeNs < stat.mtimeNs || next.ctimeNs < stat.ctimeNs) return;
+      }
+      // Without an entry count, even a native unlink can mask a concurrent
+      // registration in its timestamp change. Compare names, not PIDs.
+      if ((!guarded || !counted) && !matches(dir, names, next)) return;
+      entry.stat = next;
+      dirs.set(dir, entry);
+    } catch { /* Refresh before considering the next candidate. */ }
   };
   return index;
 }
@@ -5236,7 +5299,7 @@ function rotateShadowLocked({
   const mine = [];
   const liveSiblings = new Map();
   const retired = new Map();
-  const index = rotationIndex();
+  const index = rotationIndex(unlink);
   const checkRawPins = Number.isSafeInteger(protectCurrentRawAfterSeq);
   const checkPinRing = Number.isSafeInteger(protectCurrentRawPinRing);
   const pinState = checkRawPins ? readRawPins(sessionPath) : null;
@@ -5397,7 +5460,7 @@ function rotateShadowLocked({
         verifyRotationScope();
         rotationScope.reclaiming = true;
       }
-      unlink(file.path);
+      index.unlink(file.path);
     } catch (error) {
       if (error?.code !== "ENOENT") {
         restoreRemovedWxi();
@@ -5414,11 +5477,13 @@ function rotateShadowLocked({
     freed += file.size;
     deleted += 1;
     lastRemoved = file;
+    // A participant joining during the body unlink also protects its sidecars.
+    if (retired.has(file) && participantLive(dirname(file.path), alive, index)) continue;
     if (file.name.startsWith("raw-")) {
       if (rawMarkers?.state === "dead") clearStrandedWxi(rawMarkers.deadMarkers);
       if (rawFileIdentity) clearStrandedWxiByPathInode(file.path, rawFileIdentity);
       try {
-        unlink(`${file.path}.meta.json`);
+        index.unlink(`${file.path}.meta.json`);
       } catch {}
       if (rawMarkers?.state === "dead") {
         for (const m of rawMarkers.deadMarkers) {
@@ -5442,11 +5507,10 @@ function rotateShadowLocked({
     } else if ((!sharedOverlap || retired.has(file)) && PENDING_BACKUP_NAME_RE.test(file.name) &&
                readPendingCutSidecar(file.path, alive, recoveredOwner, retired.has(file)) === "orphan") {
       try {
-        if (unlink === unlinkSync) unlinkPendingSidecarLocked(file.path);
-        else unlink(`${file.path}.pending`);
+        if (unlink === unlinkSync) unlinkPendingSidecarLocked(file.path, index.unlink);
+        else index.unlink(`${file.path}.pending`);
       } catch {}
     }
-    if (unlink === unlinkSync) index.removed(dirname(file.path));
   }
   const fits = used + incomingBytes <= cap;
   const ok = !failed && (oversize || fits);

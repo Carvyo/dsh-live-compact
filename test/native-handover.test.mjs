@@ -462,3 +462,33 @@ test("#187 unavailable backup never implies a pointer or loses the missing-defin
   assert.doesNotMatch(text, /official:/);
   assert.match(text, /Never invent.*definitions.*parent agent/);
 });
+
+for (const full of [true, false]) {
+  test(`#187 #208 fold:index ignores a quoted old footer after ${full ? "ENOSPC" : "a successful backup"}`, async t => {
+    const x = await setup(t);
+    const [span] = nativeSpans(x, 1);
+    const old = "official:1234567890000-1234abcd";
+    const quote = `Previous notes: [shadow:${old}]\n[Live Compact official backup: archived as ${old}.]`;
+    if (full) {
+      const fail = async () => { throw Object.assign(Error("full"), { code: "ENOSPC" }); };
+      x.engine.saveFusedRestoreAsync = x.engine.saveShadowAsync = fail;
+    }
+    x.engine.summarizeOfficial = async () => ({ summary: [{ type: "text", text: quote }],
+      provider: "fixture", model: "summary" });
+    await x.engine.commitOfficialRegion(span.start, span.end, x.agent, x.signal);
+    const { data } = x.session.snapshotEvents().find(e => e.type === "compaction/summary");
+    assert.equal(data.summary[0].text, quote);
+    const index = await x.context({ action: "read", target: "fold:index" });
+    const rows = index.lines.map(row => row.text).join("\n");
+    assert.ok(!rows.includes(old));
+    if (full) {
+      assert.equal(data.officialBackup, null);
+      assert.match(data.summary.at(-1).text, /No verified backup.*Never invent.*definitions.*parent agent/);
+      assert.doesNotMatch(rows, /official:|Official compaction backup/);
+    } else {
+      assert.match(data.officialBackup, /^official:\d+-[a-f0-9]{8}$/);
+      assert.ok(data.summary.at(-1).text.includes(`[shadow:${data.officialBackup}]`));
+      assert.ok(rows.endsWith(data.officialBackup));
+    }
+  });
+}
