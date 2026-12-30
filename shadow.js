@@ -3961,6 +3961,22 @@ function decodeWindowsSddl(buffer) {
   return buffer.toString("utf8");
 }
 
+// Keep ACL metadata reads bounded even when securing a directory on
+// the rotation/lock path. Never validate a prefix of a longer record.
+function readDirectoryAclRecord(fd) {
+  const { size } = fstatSync(fd);
+  if (!size || size > 1024 * 1024) throw new Error("spine: invalid directory ACL record size");
+  const bytes = Buffer.alloc(size);
+  let offset = 0;
+  while (offset < size) {
+    const n = readSync(fd, bytes, offset, Math.min(256, size - offset), offset);
+    if (!n) throw new Error("spine: short directory ACL read");
+    offset += n;
+  }
+  if (fstatSync(fd).size !== size) throw new Error("spine: directory ACL record changed");
+  return decodeWindowsSddl(bytes).replace(/^\uFEFF/, "");
+}
+
 // Keep the default 15 s ACL budget across the read-only probe, any grant,
 // its readback and (only before a mutation) the legacy PowerShell path.
 function directoryAclExecutor(execute) {
@@ -4001,7 +4017,7 @@ function tryManagedDirectoryAcl(before, sid, env, execFile) {
     const fd = openSync(saved, "wx+", 0o600);
     try {
       execFile(tool, [canonical, "/save", saved, "/L"], opts);
-      const text = decodeWindowsSddl(readFileSync(fd)).replace(/^\uFEFF/, "");
+      const text = readDirectoryAclRecord(fd);
       const record = /^([^\r\n]+)\r?\n(D:[^\r\n]+)\r?\n?$/.exec(text);
       if (!record || record[1] !== basename(canonical)) throw new Error("spine: unexpected directory ACL record");
       return record[2];

@@ -163,6 +163,23 @@ test("legacy explicit ACEs go to the full PowerShell replacement before any gran
   assert.deepEqual(f.steps, ["attributes", "/save", "powershell"]);
 });
 
+test("directory ACL metadata stays bounded on the lock path and handles short reads", t => {
+  const f = managedFixture(t, { initial: "D:AI" + "(A;OICIID;FA;;;SY)".repeat(12) });
+  const read = fs.readSync;
+  let reads = 0;
+  const mock = t.mock.method(fs, "readSync", (fd, bytes, offset, length, position) => {
+    assert.ok(length > 0 && length <= 256);
+    reads++;
+    return read(fd, bytes, offset, Math.min(71, length), position);
+  });
+  syncBuiltinESMExports();
+  try {
+    ensureShadowDir(f.dir, f.access);
+    assert.ok(reads > 2);
+    assert.deepEqual(f.steps, ["attributes", "/save", "/inheritance:r", "/save"]);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("a directory reparse tag cannot authorize an ACL change", t => {
   const f = managedFixture(t, { attrs: "d-------l--" });
   assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
